@@ -14,7 +14,14 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
 // パソコンのChrome・Edgeなら、画面共有を使ってパソコンで流れている音（オンライン会議など）を直接録れる
 const canCapturePC = !isIOS && !/Android/i.test(navigator.userAgent) &&
   !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
-const VERSION = '2026-12-20e';
+const VERSION = '2026-12-20f';
+/* 録音中の文字起こしをどちらでするか：'ai'（GoogleのAI）/'device'（端末の音声認識） */
+function liveEngine() {
+  const e = Settings.v.liveEngine || 'auto';
+  if (e === 'device') return SR ? 'device' : (Settings.v.key && window.WebSocket ? 'ai' : 'none');
+  if (e === 'ai') return Settings.v.key && window.WebSocket ? 'ai' : (SR ? 'device' : 'none');
+  return Settings.v.key && window.WebSocket ? 'ai' : (SR ? 'device' : 'none');   // 自動：キーがあればAI
+}
 function audioWanted() {
   return !!window.MediaRecorder && Settings.v.audio;
 }
@@ -24,7 +31,7 @@ const DEFAULT_VOCAB = ['日本共産党', '民青', 'しんぶん赤旗', '放�
 
 /* ---------- 設定（この端末の中だけ） ---------- */
 const Settings = {
-  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: true, context: true, audio: true, meeting: true, pcAudio: false },
+  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: true, context: true, audio: true, meeting: true, pcAudio: false, liveEngine: 'auto' },
   load() {
     try {
       const s = JSON.parse(localStorage.getItem('mojiokoshi-settings') || '{}');
@@ -320,6 +327,12 @@ function settingsHTML() {
     <label class="chk"><input type="checkbox" id="sMeeting" ${v.meeting ? 'checked' : ''}><span>会議向けの録音（小さい声・スピーカーの声も拾う）<small>声の大きい人と小さい人の音量をそろえて録音します。遠くの小さい声やスピーカーから出る声（電話のスピーカー・オンライン会議など）が「雑音」や「エコー」として消されないよう、ブラウザの雑音消しとエコー消しを切ります。ひとりで話すだけなら、外しても大丈夫です。</small></span></label>
     ${canCapturePC ? `<label class="chk"><input type="checkbox" id="sPc" ${v.pcAudio ? 'checked' : ''}><span>パソコンで流れている音も一緒に録る<small>オンライン会議などの相手の声を、スピーカーを通さずにそのまま録音します（Chrome・Edge）。録音を始めるときに画面共有の画面が出るので、会議の画面かタブを選び、「音声を共有する」にチェックを入れてください。「会議向けの録音」がオンのときだけ使えます。</small></span></label>` : ''}
   </div>`}
+  <div class="form">
+    <h2>録音中の文字起こし</h2>
+    <p>録音しながら文字を出すしくみを選べます。GoogleのAIは、iPhoneのChromeでも動き、漢字も正確です（APIキーが必要・料金は清書とほぼ同じくらい）。</p>
+    ${[['auto', '自動（APIキーがあればGoogleのAI、なければ端末の音声認識）'], ['ai', 'GoogleのAI'], ['device', '端末の音声認識（Safari・Chromeのパソコン版など）']].map(([val, label]) =>
+      `<label class="chk"><input type="radio" name="sEngine" value="${val}" ${(v.liveEngine || 'auto') === val ? 'checked' : ''}><span>${label}</span></label>`).join('')}
+  </div>
   <p class="meta" style="text-align:center">バージョン ${VERSION}</p>
   </div>`;
 }
@@ -331,10 +344,13 @@ function bindSettings() {
     Settings.v.context = $('sContext').checked;
     if ($('sMeeting')) Settings.v.meeting = $('sMeeting').checked;
     if ($('sPc')) Settings.v.pcAudio = $('sPc').checked;
+    const eng = document.querySelector('input[name=sEngine]:checked');
+    if (eng) Settings.v.liveEngine = eng.value;
     Settings.save();
   };
   ['sKey', 'sVocab'].forEach((id) => $(id).addEventListener('input', save));
   ['sAuto', 'sContext', 'sMeeting', 'sPc'].forEach((id) => { if ($(id)) $(id).addEventListener('change', save); });
+  document.querySelectorAll('input[name=sEngine]').forEach((el) => el.addEventListener('change', save));
   $('sKey').addEventListener('change', () => {
     const k = $('sKey').value.trim();
     $('sKeyMsg').textContent = !k ? '' : /^AIza[0-9A-Za-z_\-]{20,}$/.test(k) ? '保存しました' : '保存しました（形がふつうのキーと少しちがうようです）';
@@ -583,6 +599,48 @@ function checkLeveler() {
   if (elapsed > 4000 && A.maxRaw > 0.003) A.checked = true;
 }
 
+/* GoogleのAIでリアルタイム文字起こしを始める（使えなければ false） */
+function startLive() {
+  try {
+    if (S.liveCtx.resume) S.liveCtx.resume().catch(() => {});
+    S.live = Live.start({
+      ctx: S.liveCtx,
+      stream: S.rawStream,   // AIにはマイクそのままの音を送る
+      key: Settings.v.key,
+      vocab: Settings.vocabList(),
+      onInterim: (t) => {
+        if (!S.recording) return;
+        if (S.segStart == null) S.segStart = Date.now() - S.startAt;
+        S.interim = t;
+        updateInterim();
+      },
+      onFinal: (t) => {
+        if (S.segStart == null && S.recording) S.segStart = Date.now() - S.startAt;
+        commitLine(t);
+        S.interim = '';
+        if (S.recording) render();
+      },
+      onStatus: (st) => {
+        if (st === 'reconnecting') setNotice('AIとのつながりが切れたので、つなぎ直しています（録音は続いています）。');
+        else if (st === 'ok' && S.notice && !S.notice.err && /つなぎ直/.test(S.notice.text)) setNotice(null);
+      },
+      onFail: (why) => {
+        S.live = null;
+        if (!S.recording) return;
+        if (SR) {
+          S.engine = 'device';
+          setNotice('AIのリアルタイム文字起こしが使えなかったので、端末の音声認識に切りかえました（' + why + '）。');
+          startRecognition();
+        } else {
+          S.engine = 'none';
+          setNotice('AIのリアルタイム文字起こしが使えませんでした（' + why + '）。録音は続いています。止めたあとAIで清書できます。', true);
+        }
+      },
+    });
+    return true;
+  } catch (e) { S.live = null; return false; }
+}
+
 async function startRecording() {
   if (!SR && !window.MediaRecorder) { setNotice('このブラウザは録音にも文字起こしにも対応していません。SafariかChromeで開いてください。', true); return; }
   const wantAudio = audioWanted();
@@ -590,11 +648,13 @@ async function startRecording() {
   // 最初の版と同じふつうの録音にする（スピーカーの声は、ほかの機械から出る音なら消されない）
   const meeting = Settings.v.meeting && !isIOS;
   // iPhoneでは、ボタンを押した直後に作らないと音が動かないことがあるので、先に作る
-  const ctx = wantAudio && meeting ? makeAudioContext() : null;
+  const useLive = liveEngine() === 'ai';
+  const ctx = (wantAudio && meeting) || useLive ? makeAudioContext() : null;
+  const levelCtx = wantAudio && meeting ? ctx : null;   // 音量をそろえるのは会議向けのときだけ
   // パソコンの音も録る（ボタンを押した直後でないと画面共有を頼めないので、いちばん先に頼む）
   let pcAudio = null;
   S.display = null;
-  if (ctx && canCapturePC && Settings.v.pcAudio) {
+  if (levelCtx && canCapturePC && Settings.v.pcAudio) {
     try {
       S.display = await navigator.mediaDevices.getDisplayMedia({
         video: true,
@@ -610,7 +670,8 @@ async function startRecording() {
   S.note = { id: String(Date.now()), created: Date.now(), duration: 0, lines: [], parts: [] };
   S.interim = ''; S.segStart = null; S.restartTimes = []; S.parts = [];
 
-  if (wantAudio) {
+  S.live = null; S.liveCtx = null;
+  if (wantAudio || useLive) {
     try {
       // 会議向け：ブラウザの雑音消しは、遠くの小さい声まで「雑音」として消してしまうことがあるので切る
       S.rawStream = await navigator.mediaDevices.getUserMedia({ audio: meeting
@@ -623,31 +684,35 @@ async function startRecording() {
       return;
     }
     S.stream = S.rawStream; S.audio = null; S.dropFirstPart = false;
-    if (ctx) {
-      try { S.audio = buildLeveler(ctx, S.rawStream, pcAudio); S.stream = S.audio.stream; }
-      catch (e) { S.audio = null; ctx.close().catch(() => {}); }
+    if (levelCtx) {
+      try { S.audio = buildLeveler(levelCtx, S.rawStream, pcAudio); S.stream = S.audio.stream; }
+      catch (e) { S.audio = null; }
     }
-    S.mime = pickMime();
-    try { startPart(); }
-    catch (e) { S.mr = null; setNotice('この端末では音声の保存ができませんでした。その場の文字起こしだけ続けます。'); }
+    if (wantAudio) {
+      S.mime = pickMime();
+      try { startPart(); }
+      catch (e) { S.mr = null; setNotice('この端末では音声の保存ができませんでした。その場の文字起こしだけ続けます。'); }
+    }
+    if (useLive && ctx) { S.liveCtx = ctx; }
   }
 
   S.recording = true;
   S.startAt = Date.now();
   S.view = 'record';
-  if (!SR) setNotice(Settings.v.key
-    ? 'このブラウザはその場の文字起こしに対応していないので、録音だけします。止めたあとAIが文字にします。'
-    : 'このブラウザはその場の文字起こしに対応していないので、録音だけします。');
-  if (ctx && canCapturePC && Settings.v.pcAudio && S.audio) {
+  if (levelCtx && canCapturePC && Settings.v.pcAudio && S.audio) {
     if (pcAudio) toast('パソコンの音とマイクの音を一緒に録音しています');
     else setNotice(S.display
       ? '画面共有で「音声を共有する」にチェックが入っていなかったので、マイクの音だけ録音しています。次は共有のときにチェックを入れてください。'
       : '画面共有がキャンセルされたので、マイクの音だけ録音しています。');
   }
-  startRecognition();
+  if (S.liveCtx && startLive()) S.engine = 'ai';
+  else { S.engine = SR ? 'device' : 'none'; startRecognition(); }
+  if (S.engine === 'none') setNotice('このブラウザは録音中の文字起こしに対応していないので、録音だけします。' + (Settings.v.key
+    ? '止めたあとAIが文字にします。'
+    : '設定でGeminiのAPIキーを入れると、GoogleのAIで録音中も文字が出せます。'));
   requestWakeLock();
   S.timerId = setInterval(() => {
-    $('timer').textContent = fmtTime(Date.now() - S.startAt);
+    $('timer').textContent = fmtTime(Date.now() - S.startAt) + (S.engine === 'ai' ? '・AIで文字起こし中' : S.engine === 'device' ? '' : '・録音のみ');
     checkLeveler();
     // 長い録音は50分ごとに区切る（AIに送れる長さに合わせる）
     if (S.mr && S.mr.state === 'recording' && Date.now() - S.partAt > PART_MS) {
@@ -668,6 +733,7 @@ async function stopRecording() {
   releaseWakeLock();
 
   if (S.rec) { try { S.rec.stop(); } catch (e) {} }
+  if (S.live) { S.live.stop(); S.live = null; }
   if (S.interim) { commitLine(S.interim); S.interim = ''; }
   const note = S.note;
   note.duration = Date.now() - S.startAt;
@@ -683,6 +749,8 @@ async function stopRecording() {
   if (S.rawStream) S.rawStream.getTracks().forEach((t) => t.stop());
   if (S.display) { S.display.getTracks().forEach((t) => t.stop()); S.display = null; }
   if (S.audio) S.audio.ctx.close().catch(() => {});
+  if (S.liveCtx && (!S.audio || S.liveCtx !== S.audio.ctx)) S.liveCtx.close().catch(() => {});
+  S.liveCtx = null;
   if (S.dropFirstPart && S.parts.length > 1) S.parts.shift();
   note.parts = S.parts.slice();
   S.stream = null; S.rawStream = null; S.audio = null; S.mr = null; S.mrStop = null; S.parts = []; S.dropFirstPart = false;
@@ -715,7 +783,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') setTimeout(retryJobs, 500);
   if (document.visibilityState === 'visible' && (S.recording || S.jobs.size)) {
     requestWakeLock();
-    if (S.recording && !S.recActive && SR && !(S.notice && S.notice.err)) startRecognition();
+    if (S.recording && S.engine === 'device' && !S.recActive && SR && !(S.notice && S.notice.err)) startRecognition();
   }
 });
 
@@ -845,6 +913,6 @@ window.addEventListener('beforeunload', (e) => {
       }
     }
   } catch (e) { S.notice = { text: 'この端末に保存できない設定になっています（プライベートブラウズなど）。', err: true }; }
-  if (!SR && !S.notice) S.notice = { text: 'このブラウザはその場の文字起こしに対応していません（録音とAIの清書は使えます）。iPhone・MacはSafari、パソコンはChromeがおすすめです。', err: false };
+  if (!SR && !S.notice && liveEngine() === 'none') S.notice = { text: 'このブラウザは録音中の文字起こしに対応していません。iPhoneならSafariで開くか、設定でGeminiのAPIキーを入れると、GoogleのAIで録音中も文字が出せます。', err: false };
   render();
 })();
