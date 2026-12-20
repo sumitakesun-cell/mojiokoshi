@@ -161,7 +161,7 @@ const Live = (() => {
     const sess = { ws, ready: false, gotText: false, closed: false, queue: [] };
     ws.onopen = () => {
       const tr = { languageCodes: ['ja-JP'], mode: 'SMART' };
-      if (vocab.length) tr.customVocabulary = vocab.slice(0, 300);
+      if (vocab && vocab.length) tr.customVocabulary = vocab.slice(0, 300);
       ws.send(JSON.stringify({ setup: { model: MODEL, generationConfig: { responseModalities: ['TEXT'] }, inputAudioTranscription: tr } }));
       sess.ready = true;
       sess.queue.splice(0).forEach((m) => ws.send(m));
@@ -193,7 +193,8 @@ const Live = (() => {
   /* 録音中ずっと動く本体
      ctx：AudioContext（ボタンを押した直後に作ったもの）、stream：マイクの音
      onLevel：音の大きさを 1秒に約10回知らせる（{ inDb：マイクの音, outDb：AIに送る音, gainDb：上げ幅 }） */
-  function start({ ctx, stream, key, vocab, onInterim, onFinal, onFail, onStatus, onLevel }) {
+  /* vocab：AIに渡す「よく出る言葉」。空なら渡さない（渡すと、AIがその言葉をだれも言っていないのに書くことがある） */
+  function start({ ctx, stream, key, vocab = [], onInterim, onFinal, onFail, onStatus, onLevel }) {
     const st = { running: true, sess: null, old: null, fails: 0, startedAt: Date.now(), anyText: false };
     const agc = makeAGC(RATE);
     st.agc = agc.state;
@@ -271,5 +272,55 @@ const Live = (() => {
     return st;
   }
 
-  return { start, makeResampler, makeAGC, MODEL };
+  /* AIが「よく出る言葉」をそのまま書いてしまったところ（だれも言っていないのに、言葉の一覧が出る）を取りのぞく
+     実際に出た例：「了解です。日本共産党、民青、しんぶん赤旗、…やかプロ。」「了解です。\n\n・日本共産党\n・民青…」
+     「'日本共産党', '民青', …'やかプロ'。」
+     - よく出る言葉が3つ以上、句読点・空白・改行・かっこ・箇条書きの記号だけをはさんで続いているところを消す
+       （まわりのかっこ・記号と、終わりの「。」も一緒に）
+     - そのすぐ前の「了解です。」「承知しました。」「はい、」などの返事も一緒に消す（一覧のすぐ前にあるときだけ）
+     - ふつうの話の中の1つ・2つ（「日本共産党と民青の会議です」）は消さない
+     partial：途中の文字のとき true。文字の終わりが「了解です。＋言葉の一覧の書きかけ」なら、そこも出さない
+     （3つそろう前に、ちらっと出るのを防ぐ） */
+  const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
+  const ECHO_ACK = '(?:了解(?:です|しました|いたしました)?|承知(?:しました|いたしました|です)|かしこまりました|わかりました|分かりました|はい)[\\s、,，。.．!！]*';
+  const ECHO_OPEN = '(?:[\\s\'’‘"“”「『（(\\[【・･*•●◦▪\\-–—―]|\\d{1,2}[.)．）])*';                         // 一覧の前につく記号
+  const ECHO_MID = '(?:[\\s、,，。.．・･\'’‘"“”「」『』（）()\\[\\]【】*•●◦▪\\-–—―:：;；/／]|\\d{1,2}[.)．）])*';   // 言葉と言葉のあいだ
+  const ECHO_CLOSE = '[\\s、,，。.．・･\'’"”」』）)\\]】*•●◦▪\\-–—―:：;；…‥]*';           // 一覧の後ろにつく記号
+  let echoCache = null;
+  function echoRegex(vocabList) {
+    const terms = [...new Set((vocabList || []).map((t) => String(t || '').trim()).filter(Boolean))]
+      .sort((a, b) => b.length - a.length);
+    const sig = terms.join('\n');
+    if (echoCache && echoCache.sig === sig) return echoCache;
+    if (!terms.length) return (echoCache = { sig, run: null, tail: null });
+    const T = '(?:' + terms.map(reEsc).join('|') + ')';
+    // 言葉の書きかけ（min文字以上）
+    const prefixes = (min) => {
+      const pre = new Set();
+      terms.forEach((t) => { for (let i = min; i < t.length; i++) pre.add(t.slice(0, i)); });
+      return pre.size ? '(?:' + [...pre].sort((a, b) => b.length - a.length).map(reEsc).join('|') + ')' : '(?!)';
+    };
+    const P1 = prefixes(1), P2 = prefixes(2);
+    const run = new RegExp(`${ECHO_OPEN}(?:${ECHO_ACK}){0,2}${ECHO_OPEN}${T}(?:${ECHO_MID}${T}){2,}${ECHO_CLOSE}`, 'g');
+    const tail = new RegExp(`${ECHO_OPEN}(?:${ECHO_ACK}){1,2}${ECHO_OPEN}(?:(?:${T}${ECHO_MID})+${P1}?|${P2})${ECHO_CLOSE}$`);
+    return (echoCache = { sig, run, tail });
+  }
+  function stripVocabEcho(text, vocabList, partial) {
+    text = String(text == null ? '' : text);
+    const re = echoRegex(vocabList);
+    if (!re.run || !text) return text;
+    const cut = (m, off, all) => {
+      const before = all.slice(0, off), after = all.slice(off + m.length);
+      if (!before.trim() || !after.trim()) return '';
+      return /\n/.test(m) ? '\n' : ' ';
+    };
+    re.run.lastIndex = 0;
+    let out = text.replace(re.run, cut);
+    if (partial) out = out.replace(re.tail, '');
+    if (out === text) return text;
+    out = out.trim();
+    return /[^\s、,，。.．・･'’‘"“”「」『』（）()\[\]【】*•●◦▪\-–—―:：;；…‥!！?？]/.test(out) ? out : '';   // 記号しか残らないなら、何も出さない
+  }
+
+  return { start, makeResampler, makeAGC, stripVocabEcho, MODEL };
 })();

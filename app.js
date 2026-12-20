@@ -5,6 +5,7 @@
    - 録音：MediaRecorder（50分ごとに区切って保存）
    - 録音中のAI文字起こし：live.js（Gemini Live。設定でAPIキーを入れたときだけ。小さい声も持ち上げて送る）
    - AIで清書：ai.js（いまは新しく始めない。前の版で清書したものを見せるのと、途中だったものの続きだけ）
+   - マイク：録音と録音のあいだもつないだままにできる（設定。許可を聞かれる回数を減らす）
    - 保存：この端末の中（IndexedDB）
    ========================================================= */
 
@@ -15,7 +16,7 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
 // パソコンのChrome・Edgeなら、画面共有を使ってパソコンで流れている音（オンライン会議など）を直接録れる
 const canCapturePC = !isIOS && !/Android/i.test(navigator.userAgent) &&
   !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
-const VERSION = '2026-12-20h';
+const VERSION = '2026-12-20i';
 /* 録音中の文字起こしをどちらでするか：'ai'（GoogleのAI）/'device'（端末の音声認識） */
 function liveEngine() {
   const e = Settings.v.liveEngine || 'auto';
@@ -32,7 +33,7 @@ const DEFAULT_VOCAB = ['日本共産党', '民青', 'しんぶん赤旗', '放�
 
 /* ---------- 設定（この端末の中だけ） ---------- */
 const Settings = {
-  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: false, context: true, audio: true, meeting: true, pcAudio: false, liveEngine: 'auto' },
+  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: false, context: true, audio: true, meeting: true, pcAudio: false, liveEngine: 'auto', sendVocab: false, keepMic: true },
   load() {
     try {
       const s = JSON.parse(localStorage.getItem('mojiokoshi-settings') || '{}');
@@ -81,6 +82,7 @@ const S = {
   stream: null,        // 録音に使う音（会議向けのときは音量をそろえたもの）
   rawStream: null,     // マイクそのままの音
   audio: null,         // 音量をそろえるしくみ（AudioContext など）
+  keptMic: null,       // 録音と録音のあいだ、つないだままにしているマイク { stream, key, hiddenAt }
   mr: null,
   mrStop: null,
   partAt: 0,
@@ -303,8 +305,13 @@ function settingsHTML() {
   </div>
   <div class="form">
     <h2>よく出る言葉</h2>
-    <p>人の名前・団体名・専門の言葉などを1行に1つ書くと、その表記で文字にしやすくなります（録音しながらGoogleのAIで文字にするときに使います）。</p>
+    <p id="sVocabNote">${vocabNote()}</p>
     <textarea id="sVocab" placeholder="例：〇〇小学校">${esc(v.vocab)}</textarea>
+    <label class="chk"><input type="checkbox" id="sSendVocab" ${v.sendVocab ? 'checked' : ''}><span>よく出る言葉をAIに渡す<small>渡すと、その表記で文字にしやすくなります。ただし、だれも言っていないのに、AIがこの言葉を勝手に書くことがあるので、最初はオフにしています。オンでもオフでも、言葉の一覧がそのまま出てしまったところは、自動で取りのぞきます。</small></span></label>
+  </div>
+  <div class="form">
+    <h2>マイク</h2>
+    <label class="chk"><input type="checkbox" id="sKeepMic" ${v.keepMic !== false ? 'checked' : ''}><span>マイクをつないだままにする（許可を聞かれる回数を減らす）<small>このページを開いているあいだ、録音と録音のあいだもマイクをつないだままにします（スマホのマイクのマークがついたままになることがあります）。録音していないときは、何も録音せず、どこにも送りません。タブを閉じると、マイクをはなします。</small></span></label>
   </div>
   ${isIOS ? `<div class="form">
     <h2>iPhoneでの録音について</h2>
@@ -323,10 +330,20 @@ function settingsHTML() {
   <p class="meta" style="text-align:center">バージョン ${VERSION}</p>
   </div>`;
 }
+/* 「よく出る言葉」の説明（AIに渡していないときは、いまは使っていないことがわかるように） */
+function vocabNote() {
+  return Settings.v.sendVocab
+    ? '人の名前・団体名・専門の言葉などを1行に1つ書くと、その表記で文字にしやすくなります（録音しながらGoogleのAIで文字にするときに使います）。'
+    : '人の名前・団体名・専門の言葉などを1行に1つ書いておけます。いまは下の「よく出る言葉をAIに渡す」がオフなので、文字起こしには使っていません（AIがこの言葉の一覧を勝手に書いてしまったときに、取りのぞくためにだけ使います）。';
+}
 function bindSettings() {
   const save = () => {
     Settings.v.key = $('sKey').value.trim();
     Settings.v.vocab = $('sVocab').value;
+    Settings.v.sendVocab = $('sSendVocab').checked;
+    Settings.v.keepMic = $('sKeepMic').checked;
+    $('sVocabNote').textContent = vocabNote();
+    if (!Settings.v.keepMic) releaseKeptMic();   // オフにしたら、つないだままのマイクをすぐはなす
     if ($('sMeeting')) Settings.v.meeting = $('sMeeting').checked;
     if ($('sPc')) Settings.v.pcAudio = $('sPc').checked;
     const eng = document.querySelector('input[name=sEngine]:checked');
@@ -334,7 +351,7 @@ function bindSettings() {
     Settings.save();
   };
   ['sKey', 'sVocab'].forEach((id) => $(id).addEventListener('input', save));
-  ['sMeeting', 'sPc'].forEach((id) => { if ($(id)) $(id).addEventListener('change', save); });
+  ['sMeeting', 'sPc', 'sSendVocab', 'sKeepMic'].forEach((id) => { if ($(id)) $(id).addEventListener('change', save); });
   document.querySelectorAll('input[name=sEngine]').forEach((el) => el.addEventListener('change', save));
   $('sKey').addEventListener('change', () => {
     const k = $('sKey').value.trim();
@@ -440,26 +457,43 @@ function isRevision(oldText, newText) {
   const q = sameSuffix(a, b, Math.min(a.length, b.length) - p);
   return q >= 2 && b.length < a.length && p + q === b.length;
 }
+/* AIが「よく出る言葉」の一覧をそのまま書いたところを取りのぞく（live.js）。
+   AIに渡していないときも、設定の言葉をぜんぶ使って取りのぞく。partial：途中の文字のとき true */
+function stripEcho(text, partial) {
+  return Live.stripVocabEcho(text, Settings.vocabList(), partial);
+}
 // leftover：録音を止めたときに残っていた「途中の文字」のとき true
-function commitLiveFinal(text, leftover) {
+// raw：AIから届いたままの文字（一覧を取りのぞく前）。前の行の続き・直しかどうかは、届いたままの文字でもくらべる
+function commitLiveFinal(text, leftover, raw) {
   text = (text || '').trim();
+  raw = raw != null ? String(raw).trim() : text;
   const segT = S.segStart;
   S.segStart = null;
-  if (!text || !S.note) return;
+  if (!S.note) return;
   const lines = S.note.lines;
   const last = S.liveLine && lines[lines.length - 1] === S.liveLine ? S.liveLine : null;
+  if (!text) {
+    // 取りのぞいたら何も残らなかった（AIが言葉の一覧だけを書いた）→ 行を足さない。
+    // 前の行が、その一覧の書きかけだったとき（届いたままの文字では前の行の続き）は、その行も消す
+    if (raw && last && S.liveRaw && isRevision(S.liveRaw, raw)) {
+      lines.pop(); S.liveLine = null; S.liveRaw = '';
+      DB.put(S.note).catch(() => {});
+    }
+    return;
+  }
   // 途中の文字が、行を言い直している途中（行より短い）なら、何もしない（同じ文を足さない・行を短くしない）
   if (leftover && last) {
     const a = squash(last.text), b = squash(text);
     if (a.startsWith(b) || (b.length < a.length && isRevision(last.text, text))) return;
   }
-  if (last && isRevision(last.text, text)) {
+  if (last && (isRevision(last.text, text) || (!leftover && S.liveRaw && isRevision(S.liveRaw, raw)))) {
     last.text = text;                                     // 時刻は最初のときのまま
   } else {
     const t = segT != null ? segT : Date.now() - S.startAt;
     S.liveLine = { t, text };
     lines.push(S.liveLine);
   }
+  S.liveRaw = raw;
   if (S.recording) S.note.duration = Date.now() - S.startAt;
   DB.put(S.note).catch(() => {});
 }
@@ -673,16 +707,19 @@ function startLive() {
       stream: S.rawStream,   // AIにはマイクそのままの音を送る（live.js の中で雑音カットと自動音量をかける）
       onLevel: onLiveLevel,
       key: Settings.v.key,
-      vocab: Settings.vocabList(),
-      onInterim: (t) => {
+      // 「よく出る言葉」は、設定でオンにしたときだけAIに渡す（渡すと、だれも言っていないのにAIが書くことがある）
+      vocab: Settings.v.sendVocab ? Settings.vocabList() : [],
+      onInterim: (raw) => {
         if (!S.recording) return;
-        if (S.segStart == null) S.segStart = Date.now() - S.startAt;
+        const t = stripEcho(raw, true);   // 先に言葉の一覧を取りのぞく
+        if (t.trim() && S.segStart == null) S.segStart = Date.now() - S.startAt;
         S.interim = t;
         updateInterim();
       },
-      onFinal: (t) => {
-        if (S.segStart == null && S.recording) S.segStart = Date.now() - S.startAt;
-        commitLiveFinal(t);
+      onFinal: (raw) => {
+        const t = stripEcho(raw, false);  // 先に言葉の一覧を取りのぞいてから、前の行とくらべる
+        if (t.trim() && S.segStart == null && S.recording) S.segStart = Date.now() - S.startAt;
+        commitLiveFinal(t, false, raw);
         S.interim = '';
         if (S.recording) render();
       },
@@ -707,6 +744,66 @@ function startLive() {
     return true;
   } catch (e) { S.live = null; return false; }
 }
+
+/* ---------- マイクをつないだままにする（許可を聞かれる回数を減らす） ----------
+   録音を止めてもマイクをはなさず（音は止めておく）、次の録音でそのまま使う。
+   ブラウザは、マイクをつなぎ直すたびに許可を聞くことがある（iPhoneのChromeなど）ので、つなぎ直さないようにする。
+   はなすとき：設定をオフにしたとき／ページを閉じる・はなれるとき／ページが裏に回って5分より長くたったとき。 */
+const KEEP_MIC_MS = window.__KEEP_MIC_MS || 5 * 60 * 1000;
+let keptMicTimer = null;
+function releaseKeptMic() {
+  clearTimeout(keptMicTimer); keptMicTimer = null;
+  const k = S.keptMic;
+  S.keptMic = null;
+  if (k) k.stream.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} });
+}
+/* マイクの音をもらう。前の録音のマイクが同じ設定で生きていれば、それを使う（許可は聞かれない） */
+async function getMic(rawMic) {
+  const key = rawMic ? 'raw' : 'std';
+  const k = S.keptMic;
+  if (k) {
+    const tracks = k.stream.getAudioTracks();
+    if (k.key === key && tracks.length && tracks.every((t) => t.readyState === 'live' && !t.muted)) {
+      clearTimeout(keptMicTimer); keptMicTimer = null;
+      S.keptMic = null;
+      tracks.forEach((t) => { t.enabled = true; });
+      return { stream: k.stream, key };
+    }
+    releaseKeptMic();   // 設定がちがう・もう切れている → はなして、つなぎ直す
+  }
+  // 会議向け：ブラウザの雑音消しは、遠くの小さい声まで「雑音」として消してしまうことがあるので切る
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: rawMic
+    ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+    : { echoCancellation: true, noiseSuppression: true } });   // 最初の版と同じ（iPhoneで動作を確認ずみ）
+  return { stream, key };
+}
+/* 録音を止めたとき：設定がオンならマイクをつないだまま（音は止める）、オフならはなす */
+function keepOrStopMic(stream, key) {
+  if (!stream) return;
+  const tracks = stream.getAudioTracks();
+  if (Settings.v.keepMic !== false && key && tracks.length && tracks.every((t) => t.readyState === 'live')) {
+    tracks.forEach((t) => { t.enabled = false; });   // つないだままでも、音は流さない
+    S.keptMic = { stream, key, hiddenAt: document.visibilityState === 'hidden' ? Date.now() : 0 };
+    if (S.keptMic.hiddenAt) keptMicTimer = setTimeout(releaseKeptMic, KEEP_MIC_MS);
+    return;
+  }
+  stream.getTracks().forEach((t) => t.stop());
+}
+window.addEventListener('pagehide', () => { if (!S.recording) releaseKeptMic(); });
+// 録音を聞き返すとき：マイクをつないだままだと、iPhoneでは音が小さく聞こえることがあるので、はなす
+document.addEventListener('play', () => { if (!S.recording) releaseKeptMic(); }, true);
+document.addEventListener('visibilitychange', () => {
+  const k = S.keptMic;
+  if (!k || S.recording) return;
+  clearTimeout(keptMicTimer); keptMicTimer = null;
+  if (document.visibilityState === 'hidden') {
+    k.hiddenAt = Date.now();
+    keptMicTimer = setTimeout(releaseKeptMic, KEEP_MIC_MS);   // 裏に回ったまま5分たったら、はなす
+  } else {
+    if (k.hiddenAt && Date.now() - k.hiddenAt > KEEP_MIC_MS) releaseKeptMic();
+    else k.hiddenAt = 0;
+  }
+});
 
 async function startRecording() {
   if (!SR && !window.MediaRecorder) { setNotice('このブラウザは録音にも文字起こしにも対応していません。SafariかChromeで開いてください。', true); return; }
@@ -739,15 +836,13 @@ async function startRecording() {
 
   setNotice(null);
   S.note = { id: String(Date.now()), created: Date.now(), duration: 0, lines: [], parts: [] };
-  S.interim = ''; S.segStart = null; S.restartTimes = []; S.parts = []; S.quietSince = 0; S.liveLine = null;
+  S.interim = ''; S.segStart = null; S.restartTimes = []; S.parts = []; S.quietSince = 0; S.liveLine = null; S.liveRaw = '';
 
   S.live = null; S.liveCtx = null;
   if (wantAudio || useLive) {
     try {
-      // 会議向け：ブラウザの雑音消しは、遠くの小さい声まで「雑音」として消してしまうことがあるので切る
-      S.rawStream = await navigator.mediaDevices.getUserMedia({ audio: rawMic
-        ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
-        : { echoCancellation: true, noiseSuppression: true } });   // 最初の版と同じ（iPhoneで動作を確認ずみ）
+      const mic = await getMic(rawMic);
+      S.rawStream = mic.stream; S.micKey = mic.key;
     } catch (e) {
       if (ctx) ctx.close().catch(() => {});
       if (S.display) { S.display.getTracks().forEach((t) => t.stop()); S.display = null; }
@@ -817,15 +912,16 @@ async function stopRecording() {
   }
   // 区切りの途中で止めたパートも、すべて入るまで少し待つ
   await new Promise((r) => setTimeout(r, 50));
-  if (S.stream) S.stream.getTracks().forEach((t) => t.stop());
-  if (S.rawStream) S.rawStream.getTracks().forEach((t) => t.stop());
+  // 音量をそろえた音（マイクから作ったもの）は止める。マイクそのものは、設定がオンならつないだままにする
+  if (S.audio && S.audio.stream) S.audio.stream.getTracks().forEach((t) => t.stop());
+  keepOrStopMic(S.rawStream, S.micKey);
   if (S.display) { S.display.getTracks().forEach((t) => t.stop()); S.display = null; }
   if (S.audio) S.audio.ctx.close().catch(() => {});
   if (S.liveCtx && (!S.audio || S.liveCtx !== S.audio.ctx)) S.liveCtx.close().catch(() => {});
   S.liveCtx = null;
   if (S.dropFirstPart && S.parts.length > 1) S.parts.shift();
   note.parts = S.parts.slice();
-  S.stream = null; S.rawStream = null; S.audio = null; S.mr = null; S.mrStop = null; S.parts = []; S.dropFirstPart = false;
+  S.stream = null; S.rawStream = null; S.micKey = null; S.audio = null; S.mr = null; S.mrStop = null; S.parts = []; S.dropFirstPart = false;
   $('meter').hidden = true;
   if (S.notice && S.notice.text === QUIET_MSG) S.notice = null;
 
