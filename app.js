@@ -11,13 +11,16 @@ const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const $ = (id) => document.getElementById(id);
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// パソコンのChrome・Edgeなら、画面共有を使ってパソコンで流れている音（オンライン会議など）を直接録れる
+const canCapturePC = !isIOS && !/Android/i.test(navigator.userAgent) &&
+  !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
 const PART_MS = window.__PART_MS || 50 * 60 * 1000;   // AIは1回に1時間までなので、50分ごとに区切る
 
 const DEFAULT_VOCAB = ['日本共産党', '民青', 'しんぶん赤旗', '放課後等デイサービス', '児童指導員', 'やかプロ'];
 
 /* ---------- 設定（この端末の中だけ） ---------- */
 const Settings = {
-  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: true, context: true, audio: true, meeting: true },
+  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: true, context: true, audio: true, meeting: true, pcAudio: false },
   load() {
     try {
       const s = JSON.parse(localStorage.getItem('mojiokoshi-settings') || '{}');
@@ -300,7 +303,8 @@ function settingsHTML() {
     <label class="chk"><input type="checkbox" id="sContext" ${v.context ? 'checked' : ''}><span>文脈チェックもする<small>文字にしたあと、もう一度AIが全体を読んで、同じ読みの別の漢字などを直します。</small></span></label>
   </div>
   <div class="form">
-    <label class="chk"><input type="checkbox" id="sMeeting" ${v.meeting ? 'checked' : ''}><span>会議向けの録音（小さい声も拾う）<small>声の大きい人と小さい人の音量をそろえて録音します。遠くの小さい声が消されないよう、ブラウザの雑音消しは切ります。ひとりで話すだけなら、外しても大丈夫です。</small></span></label>
+    <label class="chk"><input type="checkbox" id="sMeeting" ${v.meeting ? 'checked' : ''}><span>会議向けの録音（小さい声・スピーカーの声も拾う）<small>声の大きい人と小さい人の音量をそろえて録音します。遠くの小さい声やスピーカーから出る声（電話のスピーカー・オンライン会議など）が「雑音」や「エコー」として消されないよう、ブラウザの雑音消しとエコー消しを切ります。ひとりで話すだけなら、外しても大丈夫です。</small></span></label>
+    ${canCapturePC ? `<label class="chk"><input type="checkbox" id="sPc" ${v.pcAudio ? 'checked' : ''}><span>パソコンで流れている音も一緒に録る<small>オンライン会議などの相手の声を、スピーカーを通さずにそのまま録音します（Chrome・Edge）。録音を始めるときに画面共有の画面が出るので、会議の画面かタブを選び、「音声を共有する」にチェックを入れてください。「会議向けの録音」がオンのときだけ使えます。</small></span></label>` : ''}
   </div>`;
 }
 function bindSettings() {
@@ -310,10 +314,11 @@ function bindSettings() {
     Settings.v.auto = $('sAuto').checked;
     Settings.v.context = $('sContext').checked;
     Settings.v.meeting = $('sMeeting').checked;
+    if ($('sPc')) Settings.v.pcAudio = $('sPc').checked;
     Settings.save();
   };
   ['sKey', 'sVocab'].forEach((id) => $(id).addEventListener('input', save));
-  ['sAuto', 'sContext', 'sMeeting'].forEach((id) => $(id).addEventListener('change', save));
+  ['sAuto', 'sContext', 'sMeeting', 'sPc'].forEach((id) => { if ($(id)) $(id).addEventListener('change', save); });
   $('sKey').addEventListener('change', () => {
     const k = $('sKey').value.trim();
     $('sKeyMsg').textContent = !k ? '' : /^AIza[0-9A-Za-z_\-]{20,}$/.test(k) ? '保存しました' : '保存しました（形がふつうのキーと少しちがうようです）';
@@ -480,7 +485,7 @@ function makeAudioContext() {
   if (!Ctx) return null;
   try { const ctx = new Ctx(); if (ctx.resume) ctx.resume().catch(() => {}); return ctx; } catch (e) { return null; }
 }
-function buildLeveler(ctx, raw) {
+function buildLeveler(ctx, raw, extra) {
   const src = ctx.createMediaStreamSource(raw);
   const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 90;
   const comp = ctx.createDynamicsCompressor();
@@ -493,6 +498,10 @@ function buildLeveler(ctx, raw) {
   const outAn = ctx.createAnalyser(); outAn.fftSize = 1024;
   src.connect(hp); hp.connect(comp); comp.connect(gain); gain.connect(lim); lim.connect(dest);
   src.connect(rawAn); lim.connect(outAn);
+  if (extra) {   // パソコンで流れている音も、マイクの音と混ぜて同じように音量をそろえる
+    const src2 = ctx.createMediaStreamSource(extra);
+    src2.connect(hp); src2.connect(rawAn);
+  }
   return { ctx, stream: dest.stream, rawAn, outAn, maxRaw: 0, maxOut: 0, checked: false };
 }
 function levelOf(an) {
@@ -541,6 +550,20 @@ async function startRecording() {
   const meeting = Settings.v.meeting;
   // iPhoneでは、ボタンを押した直後に作らないと音が動かないことがあるので、先に作る
   const ctx = wantAudio && meeting ? makeAudioContext() : null;
+  // パソコンの音も録る（ボタンを押した直後でないと画面共有を頼めないので、いちばん先に頼む）
+  let pcAudio = null;
+  S.display = null;
+  if (ctx && canCapturePC && Settings.v.pcAudio) {
+    try {
+      S.display = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        systemAudio: 'include', selfBrowserSurface: 'exclude',
+      });
+      const at = S.display.getAudioTracks();
+      if (at.length) pcAudio = new MediaStream(at);
+    } catch (e) { S.display = null; }
+  }
 
   setNotice(null);
   S.note = { id: String(Date.now()), created: Date.now(), duration: 0, lines: [], parts: [] };
@@ -554,12 +577,13 @@ async function startRecording() {
         : { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     } catch (e) {
       if (ctx) ctx.close().catch(() => {});
+      if (S.display) { S.display.getTracks().forEach((t) => t.stop()); S.display = null; }
       setNotice('マイクが使えませんでした。ブラウザの設定でマイクを「許可」にしてください。', true);
       return;
     }
     S.stream = S.rawStream; S.audio = null; S.dropFirstPart = false;
     if (ctx) {
-      try { S.audio = buildLeveler(ctx, S.rawStream); S.stream = S.audio.stream; }
+      try { S.audio = buildLeveler(ctx, S.rawStream, pcAudio); S.stream = S.audio.stream; }
       catch (e) { S.audio = null; ctx.close().catch(() => {}); }
     }
     S.mime = pickMime();
@@ -573,6 +597,12 @@ async function startRecording() {
   if (!SR) setNotice(Settings.v.key
     ? 'このブラウザはその場の文字起こしに対応していないので、録音だけします。止めたあとAIが文字にします。'
     : 'このブラウザはその場の文字起こしに対応していないので、録音だけします。');
+  if (ctx && canCapturePC && Settings.v.pcAudio && S.audio) {
+    if (pcAudio) toast('パソコンの音とマイクの音を一緒に録音しています');
+    else setNotice(S.display
+      ? '画面共有で「音声を共有する」にチェックが入っていなかったので、マイクの音だけ録音しています。次は共有のときにチェックを入れてください。'
+      : '画面共有がキャンセルされたので、マイクの音だけ録音しています。');
+  }
   startRecognition();
   requestWakeLock();
   S.timerId = setInterval(() => {
@@ -610,6 +640,7 @@ async function stopRecording() {
   await new Promise((r) => setTimeout(r, 50));
   if (S.stream) S.stream.getTracks().forEach((t) => t.stop());
   if (S.rawStream) S.rawStream.getTracks().forEach((t) => t.stop());
+  if (S.display) { S.display.getTracks().forEach((t) => t.stop()); S.display = null; }
   if (S.audio) S.audio.ctx.close().catch(() => {});
   if (S.dropFirstPart && S.parts.length > 1) S.parts.shift();
   note.parts = S.parts.slice();
