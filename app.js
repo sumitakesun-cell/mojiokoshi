@@ -15,7 +15,7 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
 // パソコンのChrome・Edgeなら、画面共有を使ってパソコンで流れている音（オンライン会議など）を直接録れる
 const canCapturePC = !isIOS && !/Android/i.test(navigator.userAgent) &&
   !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
-const VERSION = '2026-12-20j';
+const VERSION = '2026-12-20k';
 /* 録音中の文字起こしをどちらでするか：'ai'（GoogleのAI）/'device'（端末の音声認識） */
 function liveEngine() {
   const e = Settings.v.liveEngine || 'auto';
@@ -612,10 +612,10 @@ function onLiveLevel(info) {
     $('meter').title = info.gainDb > 6 ? '小さい声も大きくして送っています（+' + Math.round(info.gainDb) + 'dB）' : '';
   }
   const now = Date.now();
-  if (info.inDb < -50) {
+  if (info.inDb < -55) {   // 実験で、これより小さい声は文字にしにくいとわかった大きさ
     if (!S.quietSince) S.quietSince = now;
     if (now - S.quietSince > 5000 && !S.notice) setNotice(QUIET_MSG);
-  } else if (info.inDb > -46) {
+  } else if (info.inDb > -51) {
     S.quietSince = 0;
     if (S.notice && S.notice.text === QUIET_MSG) setNotice(null);
   }

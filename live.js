@@ -22,13 +22,13 @@ const Live = (() => {
         こうすると、はじめから鳴っているエアコン・換気扇の音も、最初から雑音とわかる。
         ただし -35dBFS より大きい音は、近くで話している声のことが多いので、雑音は -35dBFS までとみなす）
      - 雑音よりはっきり大きいときだけ「声」とみなし、声の大きさから音量の上げ幅を決める
-       （目標は -20dBFS。上げ幅は 0〜+24dB。大きい声はそのまま＝小さくはしない）
+       （目標は -20dBFS。上げ幅は 0〜+36dB。大きい声はそのまま＝小さくはしない。
+        -72dBFS より小さい音は声とみなさない。とても小さい声（-65dBFS くらい）も声とわかるように、低めにしてある）
      - 下げるときはすぐ（約0.05秒）、上げるときはゆっくり（約1〜2秒）
      - 声がないときは上げ幅を変えない（まわりの雑音だけが大きくなるのを防ぐ）
-     - 声がない時間が0.6秒より長く続いたら、音を約1/4（-12dB）までしぼる（約0.05秒かけて）。
-       しぼりすぎない・すぐにはしぼらないのは、小さい声・遠くの声の言葉の終わりや、声とわかる前の小さな音を消さないため。
-       声が来たら、すぐ（約0.01秒で）もとにもどす。言葉と言葉のあいだの「サー」という雑音を
-       大きくしてAIに聞かせないため（雑音を言葉とまちがえて、ありもしない文字が出るのを防ぐ）
+     - 声がないときに音をしぼること（ゲート）はしない。実験で、しぼると小さい声の聞きとりと
+       「声がある」と気づくことが少し悪くなり、よくなる点は見つからなかったため（README「実験で確かめたこと」）
+     - イコライザー・雑音消しは入れない（同じ実験で、よくならない・強い雑音消しは悪くなるとわかったため）
      - 最後に、音が割れないよう、とても大きいところだけやわらかくおさえる */
   function makeAGC(rate = RATE, opt = {}) {
     const BLK = Math.max(1, Math.round(rate * 0.01));        // 10ミリ秒
@@ -36,8 +36,8 @@ const Live = (() => {
     const dbOf = (x) => 20 * Math.log10(Math.max(x, 1e-9));
     const lin = (db) => Math.pow(10, db / 20);
     const TARGET = opt.targetDb != null ? opt.targetDb : -20;
-    const MAXG = opt.maxGainDb != null ? opt.maxGainDb : 24;
-    const MIN_SPEECH = lin(-60);                               // これより小さい音は声とみなさない
+    const MAXG = opt.maxGainDb != null ? opt.maxGainDb : 36;
+    const MIN_SPEECH = lin(-72);                               // これより小さい音は声とみなさない（-65dBFS くらいのとても小さい声も拾えるように）
     const SILENT = lin(-100);                                  // これより小さいのは「音がまったくない」（マイクが動き出す前など）。雑音の大きさには数えない
     const SEED_MAX = lin(-35);                                 // はじめの雑音は、これより大きいとはみなさない
     const WARM = Math.max(1, Math.round(0.2 / bs));            // はじめの約0.2秒で、まわりの雑音を測る
@@ -48,12 +48,8 @@ const Live = (() => {
     const kDown = 1 - Math.exp(-bs / 0.05);                    // 下げる速さ
     const kUp = 1 - Math.exp(-bs / 0.6);                       // 上げる速さ（ほぼ2秒で落ち着く）
     const kLvUp = 1 - Math.exp(-bs / 0.05), kLvDown = 1 - Math.exp(-bs / 0.4);
-    const GATE_LOW = 0.25;                                     // 声がないときにしぼる大きさ（約 -12dB。小さい声・遠くの声を消さないよう、ひかえめに）
-    const HANG = Math.round(0.6 / bs);                         // 声がとぎれてから、しぼり始めるまで（0.6秒）
-    const GATE_STEP = (1 - GATE_LOW) / Math.max(1, Math.round(0.05 / bs));   // 約0.05秒でしぼりきる
-    let quietN = 0;                                            // 声でないかたまりが続いている数
     const LIM = 0.7;                                           // ここから上はやわらかくおさえる
-    const st = { gainDb: opt.startGainDb || 0, floor: SEED_MAX, level: 0, speech: false, gate: 1, inDb: -120, outDb: -120 };
+    const st = { gainDb: opt.startGainDb || 0, floor: SEED_MAX, level: 0, speech: false, inDb: -120, outDb: -120 };
     let inPow = 0, outPow = 0;                                 // メーター用（約0.1秒の平均）
     const kMeter = 1 - Math.exp(-bs / 0.1);
     const soft = (x) => {
@@ -95,13 +91,8 @@ const Live = (() => {
         // それより少し上は、最後のやわらかいおさえ（soft）にまかせる。机をたたいた音などで上げ幅が消えすぎないように）
         const over = dbOf(pk) + Math.max(g0, st.gainDb) - (-3);
         if (over > 0) { st.gainDb = Math.max(0, Math.max(g0, st.gainDb) - over); g0 = Math.min(g0, st.gainDb); }
-        // 声がないときは音をしぼる（声が来たらすぐもどす）
-        const gt0 = st.gate;
-        quietN = st.speech ? 0 : quietN + 1;
-        if (quietN === 0) st.gate = 1;
-        else if (quietN > HANG) st.gate = Math.max(GATE_LOW, st.gate - GATE_STEP);
-        // かたまりの中で上げ幅をなめらかに変える
-        const ga = lin(g0) * gt0, gb = lin(st.gainDb) * st.gate, n = end - o;
+        // かたまりの中で上げ幅をなめらかに変える（声がないときも、音はしぼらない）
+        const ga = lin(g0), gb = lin(st.gainDb), n = end - o;
         let so = 0;
         for (let i = o; i < end; i++) {
           const g = ga + (gb - ga) * ((i - o + 1) / n);
