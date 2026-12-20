@@ -77,6 +77,8 @@ const S = {
   wakeLock: null,
   notice: null,
   jobs: new Set(),     // AI清書を実行中のメモ
+  stage: {},
+  retry: new Set(),    // 電波が戻ったら続きをするメモ           // 'upload'（送信中・開いたままに）/'server'（AI側で処理中・閉じてよい）/'client'
   progress: {},        // メモごとの進み具合の文
 };
 
@@ -170,7 +172,7 @@ function render() {
         return `
         <button class="item" data-id="${esc(n.id)}">
           ${n.title ? `<div class="p" style="font-weight:600">${esc(n.title)}</div>` : ''}
-          <div class="d">${fmtDate(n.created)}・${fmtTime(n.duration || 0)}${partsOf(n).length ? '・🎙' : ''}${aiText(n) ? '・✨清書ずみ' : ''}</div>
+          <div class="d">${fmtDate(n.created)}・${fmtTime(n.duration || 0)}${partsOf(n).length ? '・🎙' : ''}${aiText(n) ? '・✨清書ずみ' : n.ai && n.ai.status === 'running' ? '・✨清書中' : ''}</div>
           <div class="p">${esc(text)}</div>
         </button>`;
       }).join('');
@@ -234,7 +236,11 @@ function aiHTML(note) {
   h += `</div><div class="ai">`;
   if (running) {
     h += `<div class="status"><span class="spin"></span>${esc(S.progress[note.id] || 'AIが清書しています…')}</div>`;
-    h += `<div class="meta" style="margin:6px 0 0">終わるまで、この画面を開いたままにしてください。</div>`;
+    h += `<div class="meta" style="margin:6px 0 0">${S.stage[note.id] === 'server'
+      ? 'アプリを閉じても、AIの側で続きます。次に開いたときに結果を受け取ります。'
+      : 'この間だけ、アプリを開いたままにしてください。'}</div>`;
+  } else if (ai && ai.status === 'running') {
+    h += `<div class="status"><span class="spin"></span>${S.retry.has(note.id) ? '電波がつながったら、続きをします…' : '続きを受け取る準備をしています…'}</div>`;
   } else if (ai && ai.status === 'done') {
     h += `<div class="body" id="aiBody" contenteditable="true">${esc(ai.text)}</div>`;
     let m = `文字をタップすると直せます。`;
@@ -303,7 +309,7 @@ function settingsHTML() {
     <label class="chk"><input type="checkbox" id="sContext" ${v.context ? 'checked' : ''}><span>文脈チェックもする<small>文字にしたあと、もう一度AIが全体を読んで、同じ読みの別の漢字などを直します。</small></span></label>
   </div>
   <div class="form">
-    <label class="chk"><input type="checkbox" id="sMeeting" ${v.meeting ? 'checked' : ''}><span>会議向けの録音（小さい声・スピーカーの声も拾う）<small>声の大きい人と小さい人の音量をそろえて録音します。遠くの小さい声やスピーカーから出る声（電話のスピーカー・オンライン会議など）が「雑音」や「エコー」として消されないよう、ブラウザの雑音消しとエコー消しを切ります。ひとりで話すだけなら、外しても大丈夫です。</small></span></label>
+    <label class="chk"><input type="checkbox" id="sMeeting" ${v.meeting ? 'checked' : ''}><span>会議向けの録音（小さい声・スピーカーの声も拾う）<small>${isIOS ? 'iPhone・iPadでは、その場の文字起こしを優先するため使いません（ふつうの録音になります）。' : ''}声の大きい人と小さい人の音量をそろえて録音します。遠くの小さい声やスピーカーから出る声（電話のスピーカー・オンライン会議など）が「雑音」や「エコー」として消されないよう、ブラウザの雑音消しとエコー消しを切ります。ひとりで話すだけなら、外しても大丈夫です。</small></span></label>
     ${canCapturePC ? `<label class="chk"><input type="checkbox" id="sPc" ${v.pcAudio ? 'checked' : ''}><span>パソコンで流れている音も一緒に録る<small>オンライン会議などの相手の声を、スピーカーを通さずにそのまま録音します（Chrome・Edge）。録音を始めるときに画面共有の画面が出るので、会議の画面かタブを選び、「音声を共有する」にチェックを入れてください。「会議向けの録音」がオンのときだけ使えます。</small></span></label>` : ''}
   </div>`;
 }
@@ -331,19 +337,36 @@ function bindSettings() {
 }
 
 /* ---------- AIで清書 ---------- */
-async function runAI(note) {
+/* AIの結果だけを保存する（ほかの所で直した名前や文字を上書きしないように、保存されている最新のメモに混ぜる） */
+async function saveAI(id, ai) {
+  try {
+    const cur = await DB.get(id);
+    if (!cur) return;   // 消されたメモ
+    cur.ai = ai;
+    await DB.put(cur);
+  } catch (e) {}
+  if (S.note && S.note.id === id) S.note.ai = ai;
+}
+
+/* resume：前に途中で閉じたものの続き */
+async function runAI(note, resume = false) {
   if (!note || S.jobs.has(note.id)) return;
-  if (!Settings.v.key) { S.prevView = S.view; S.view = 'settings'; render(); toast('APIキーを入れてください'); return; }
-  S.jobs.add(note.id);
-  requestWakeLock();   // 清書の途中で画面が消えて止まらないように
-  note.ai = { status: 'running', at: Date.now() };
-  S.progress[note.id] = 'AIの準備をしています…';
-  await DB.put(note).catch(() => {});
+  if (!Settings.v.key) { if (!resume) { S.prevView = S.view; S.view = 'settings'; render(); toast('APIキーを入れてください'); } return; }
+  const id = note.id;
+  S.jobs.add(id);
+  const job = resume && note.ai && note.ai.job ? note.ai.job : {};
+  const started = resume && note.ai && note.ai.at ? note.ai.at : Date.now();
+  const running = () => ({ status: 'running', at: started, job });
+  S.progress[id] = resume ? '前回の続きをしています…' : 'AIの準備をしています…';
+  S.stage[id] = 'client';
+  await saveAI(id, running());
   render();
-  const progress = (msg) => {
-    S.progress[note.id] = msg;
-    if (S.note && S.note.id === note.id) render();
+  const progress = (msg, stage) => {
+    S.progress[id] = msg;
+    S.stage[id] = stage || 'client';
+    if (S.note && S.note.id === id) render();
   };
+  let ai;
   try {
     const r = await AI.clean({
       parts: partsOf(note),
@@ -352,18 +375,25 @@ async function runAI(note) {
       key: Settings.v.key,
       useContext: Settings.v.context,
       progress,
+      job,
+      saveJob: () => saveAI(id, running()),
+      isAlive: () => S.jobs.has(id),
     });
-    note.ai = { status: 'done', text: r.text, warn: r.warn, models: r.models, at: Date.now() };
+    ai = { status: 'done', text: r.text, warn: r.warn, models: r.models, at: Date.now() };
     toast('AIの清書ができました');
   } catch (e) {
-    note.ai = { status: 'error', error: AI.friendly(e), at: Date.now() };
+    if (e instanceof AI.ApiError && e.status === -1) ai = null;   // 消されたなどで止めた
+    else if (e instanceof AI.ApiError && e.status === 0) {
+      // 電波が切れた・アプリが裏に回った → 途中の状態を残して、戻ってきたら続ける
+      ai = running(); S.retry.add(id);
+    } else ai = { status: 'error', error: AI.friendly(e), at: Date.now() };
   } finally {
-    S.jobs.delete(note.id);
-    delete S.progress[note.id];
-    if (!S.recording && !S.jobs.size) releaseWakeLock();
+    S.jobs.delete(id);
+    delete S.progress[id];
+    delete S.stage[id];
   }
-  await DB.put(note).catch(() => {});
-  if (S.note && S.note.id === note.id) { S.note.ai = note.ai; render(); }
+  if (ai) await saveAI(id, ai);
+  render();
 }
 
 /* ---------- その場の文字起こし（音声認識） ---------- */
@@ -547,7 +577,9 @@ function checkLeveler() {
 async function startRecording() {
   if (!SR && !window.MediaRecorder) { setNotice('このブラウザは録音にも文字起こしにも対応していません。SafariかChromeで開いてください。', true); return; }
   const wantAudio = Settings.v.audio && !!window.MediaRecorder;
-  const meeting = Settings.v.meeting;
+  // iPhone・iPadでは、マイクの設定を変えたり音を加工したりすると、その場の文字起こしが止まることがあるので、
+  // 最初の版と同じふつうの録音にする（スピーカーの声は、ほかの機械から出る音なら消されない）
+  const meeting = Settings.v.meeting && !isIOS;
   // iPhoneでは、ボタンを押した直後に作らないと音が動かないことがあるので、先に作る
   const ctx = wantAudio && meeting ? makeAudioContext() : null;
   // パソコンの音も録る（ボタンを押した直後でないと画面共有を頼めないので、いちばん先に頼む）
@@ -664,7 +696,14 @@ async function requestWakeLock() {
   try { if ('wakeLock' in navigator) S.wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
 }
 function releaseWakeLock() { try { S.wakeLock && S.wakeLock.release().catch(() => {}); } catch (e) {} S.wakeLock = null; }
+function retryJobs() {
+  if (!S.retry.size || !navigator.onLine) return;
+  const ids = [...S.retry]; S.retry.clear();
+  ids.forEach(async (id) => { const n = await DB.get(id).catch(() => null); if (n && n.ai && n.ai.status === 'running') runAI(n, true); });
+}
+window.addEventListener('online', retryJobs);
 document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') setTimeout(retryJobs, 500);
   if (document.visibilityState === 'visible' && (S.recording || S.jobs.size)) {
     requestWakeLock();
     if (S.recording && !S.recActive && SR && !(S.notice && S.notice.err)) startRecognition();
@@ -756,6 +795,7 @@ $('btnBack').onclick = () => {
 };
 $('btnDelete').onclick = async () => {
   if (!S.note || !confirm('この録音を消しますか？（元に戻せません）')) return;
+  S.jobs.delete(S.note.id);   // 清書の途中なら止める
   await DB.del(S.note.id);
   S.note = null; S.view = 'history'; render(); toast('消しました');
 };
@@ -773,19 +813,23 @@ $('main').addEventListener('click', async (e) => {
   if (!note) return;
   S.note = note; S.view = 'detail'; render();
 });
-window.addEventListener('beforeunload', (e) => { if (S.recording || S.jobs.size) { e.preventDefault(); e.returnValue = ''; } });
+// 閉じると困るのは、録音中と、音声を送っている途中だけ
+window.addEventListener('beforeunload', (e) => {
+  const busy = Object.values(S.stage).some((st) => st !== 'server');
+  if (S.recording || busy) { e.preventDefault(); e.returnValue = ''; }
+});
 
 /* ---------- はじめ ---------- */
 (async () => {
   Settings.load();
   try {
     await DB.open();
-    // 前回、清書の途中で閉じたものは「途中で止まった」にする
+    // 前回、清書の途中で閉じたものは、続きから再開する
     const notes = await DB.all();
     for (const n of notes) {
       if (n.ai && n.ai.status === 'running') {
-        n.ai = { status: 'error', error: '清書の途中で画面が閉じられたため、止まりました。「やり直す」を押してください。', at: Date.now() };
-        await DB.put(n);
+        if (Settings.v.key) setTimeout(() => runAI(n, true), 300);
+        else await saveAI(n.id, { status: 'error', error: 'APIキーがないため、清書を続けられませんでした。', at: Date.now() });
       }
     }
   } catch (e) { S.notice = { text: 'この端末に保存できない設定になっています（プライベートブラウズなど）。', err: true }; }

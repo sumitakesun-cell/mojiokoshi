@@ -146,46 +146,71 @@ const AI = (() => {
     return out.join('');
   }
 
-  /* ---------- 1. 専用AIで文字起こし ---------- */
-  async function transcribe(file, mime, vocab, key) {
-    const base = { language_codes: ['ja-JP'] };
-    const v = vocab.slice(0, 300);
-    // 書き方の違いに備えて、通らなければ次の形で送り直す
-    const variants = [
-      Object.assign({}, base, { mode: { type: 'smart' } }, v.length ? { custom_vocabulary: v } : {}),
-      Object.assign({}, base, { mode: 'smart' }, v.length ? { custom_vocabulary: v } : {}),
-      Object.assign({}, base, { mode: { type: 'smart' } }),
-      Object.assign({}, base),
-    ];
+  /* ---------- サーバー側で続けてもらう処理（閉じても止まらない） ----------
+     background: true で頼むと、AIはサーバー側で処理を続ける。番号（id）を
+     この端末に保存しておけば、アプリを閉じても、次に開いたときに結果を受け取れる。 */
+  const DONE = /complete|succeed|done/i, BAD = /fail|cancel|expire/i;
+
+  async function postInteraction(variants, key) {
     let lastErr;
-    for (const tc of variants) {
+    for (const body of variants) {
       try {
         const res = await call(BASE + '/v1beta/interactions', {
           method: 'POST',
           headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: TRANSCRIBE_MODEL,
-            input: [{ type: 'audio', uri: file.uri, mime_type: mime }],
-            generation_config: { transcription_config: tc },
-          }),
+          body: JSON.stringify(body),
         });
-        let j = await res.json();
-        // 時間がかかるときは、終わるまで待つ（最大およそ20分）
-        for (let i = 0; i < 400 && j.id && j.status && !/complete|succeed|done|fail|cancel/i.test(j.status); i++) {
-          await sleep(3000);
-          const st = await call(`${BASE}/v1beta/interactions/${encodeURIComponent(j.id)}`, { headers: { 'x-goog-api-key': key } });
-          j = await st.json();
-        }
-        if (j.status && /fail|cancel/i.test(j.status)) throw new ApiError(500, '文字起こしが失敗しました（' + j.status + '）');
-        const text = extractText(j).trim();
-        if (!text) throw new ApiError(500, '文字起こしの結果が空でした');
-        return text;
+        return await res.json();
       } catch (e) {
         lastErr = e;
         if (!(e instanceof ApiError) || e.status !== 400 || isAuthError(e)) throw e;
       }
     }
     throw lastErr;
+  }
+
+  /* 終わるまで待つ（電波が切れても、つながるまで待ち続ける。最大およそ40分） */
+  async function pollInteraction(id, key, isAlive) {
+    const until = Date.now() + 40 * 60 * 1000;
+    let wait = 2000;
+    while (Date.now() < until) {
+      if (isAlive && !isAlive()) throw new ApiError(-1, 'stopped');
+      let res;
+      try { res = await fetch(`${BASE}/v1beta/interactions/${encodeURIComponent(id)}`, { headers: { 'x-goog-api-key': key } }); }
+      catch (e) { await sleep(5000); continue; }   // 電波がない・画面が裏にある → 少し待って続ける
+      if (res.ok) {
+        const j = await res.json();
+        if (!j.status || DONE.test(j.status)) return j;
+        if (BAD.test(j.status)) throw new ApiError(500, 'AIの処理が止まりました（' + j.status + '）');
+      } else if (res.status === 404 || res.status === 400) {
+        throw new ApiError(404, 'AIの処理が見つかりませんでした', 'poll');
+      } else if (isAuthError(await readError(res).catch(() => null))) {
+        throw new ApiError(res.status, 'API key');
+      }
+      await sleep(wait);
+      wait = Math.min(wait + 1000, 8000);
+    }
+    throw new ApiError(500, '時間がかかりすぎたので止めました');
+  }
+
+  /* ---------- 1. 専用AIで文字起こし ---------- */
+  function transcribeBodies(file, mime, vocab) {
+    const base = { language_codes: ['ja-JP'] };
+    const v = vocab.slice(0, 300);
+    // 書き方の違いに備えて、通らなければ次の形で送り直す
+    const tcs = [
+      Object.assign({}, base, { mode: { type: 'smart' } }, v.length ? { custom_vocabulary: v } : {}),
+      Object.assign({}, base, { mode: 'smart' }, v.length ? { custom_vocabulary: v } : {}),
+      Object.assign({}, base, { mode: { type: 'smart' } }),
+      Object.assign({}, base),
+    ];
+    const out = [];
+    tcs.forEach((tc) => {
+      const body = { model: TRANSCRIBE_MODEL, input: [{ type: 'audio', uri: file.uri, mime_type: mime }], generation_config: { transcription_config: tc } };
+      out.push(Object.assign({ background: true }, body));   // まずはサーバー側で続けてもらう形
+      out.push(body);                                        // だめなら、ふつうの形
+    });
+    return out;
   }
 
   /* ---------- 文章を作るAIを呼ぶ（モデルが使えなければ次を試す） ---------- */
@@ -258,64 +283,132 @@ const AI = (() => {
     ].join('\n');
   }
 
-  async function contextPass(a, b, vocab, key) {
-    const base = a || b;
-    const r = await generate([{ text: contextPrompt(a, b, vocab) }], key);
-    let text = r.text.replace(/^```[a-z]*\n?|```$/g, '').trim();
-    // 要約されてしまった（極端に短い）ときは、直す前の文を使う
-    const len = (s) => s.replace(/\s/g, '').length;
-    if (len(text) < len(base) * 0.6) return { text: base, model: r.model, skipped: true };
-    return { text, model: r.model, skipped: false };
+  function notTooShort(text, base) {
+    const len = (x) => x.replace(/\s/g, '').length;
+    return len(text) >= len(base) * 0.6;
   }
+  function tidy(text) { return String(text || '').replace(/^```[a-z]*\n?|```$/g, '').trim(); }
 
-  /* ---------- まとめて実行 ---------- */
-  async function clean({ parts, draft, vocab, key, useContext, progress }) {
-    vocab = (vocab || []).map((s) => s.trim()).filter(Boolean);
+  /* ---------- まとめて実行（途中から続きができる） ----------
+     job：途中の状態。saveJob(job) で端末に保存され、次に開いたときに続きから始める。 */
+  async function clean({ parts, draft, vocab, key, useContext, progress, job, saveJob, isAlive }) {
+    vocab = (vocab || []).map((x) => x.trim()).filter(Boolean);
+    job = job || {};
+    job.parts = job.parts || [];
+    const save = async () => { if (saveJob) await saveJob(job); };
     const used = [];
-    let a = '';
-    let warn = '';
+    let warn = job.warn || '';
 
     if (parts && parts.length) {
-      const texts = [];
       for (let i = 0; i < parts.length; i++) {
         const n = parts.length > 1 ? `（${i + 1}/${parts.length}）` : '';
+        const P = job.parts[i] = job.parts[i] || {};
+        if (P.text) continue;
         const mime = apiMime(parts[i].type);
-        progress(`音声をAIに送っています${n}…`);
-        const file = await upload(parts[i], mime, key);
-        try {
-          progress(`専用AIで文字にしています${n}…（長い録音は数分かかります）`);
-          let t;
+
+        for (let attempt = 0; attempt < 2 && !P.text; attempt++) {
           try {
-            t = await transcribe(file, mime, vocab, key);
-            if (!used.includes(TRANSCRIBE_MODEL)) used.push(TRANSCRIBE_MODEL);
+            if (P.iid) {
+              progress(`専用AIが文字にしています${n}…（閉じても大丈夫です）`, 'server');
+              const j = await pollInteraction(P.iid, key, isAlive);
+              P.text = extractText(j).trim();
+              if (!P.text) throw new ApiError(500, '文字起こしの結果が空でした');
+            } else {
+              if (!P.uri) {
+                progress(`音声をAIに送っています${n}…（送り終わるまで開いたままにしてください）`, 'upload');
+                const f = await upload(parts[i], mime, key);
+                P.uri = f.uri; P.name = f.name;
+                await save();
+              }
+              progress(`専用AIが文字にしています${n}…（閉じても大丈夫です）`, 'server');
+              const j0 = await postInteraction(transcribeBodies({ uri: P.uri }, mime, vocab), key);
+              if (j0.id && j0.status && !DONE.test(j0.status)) {
+                P.iid = j0.id; await save();
+                const j = await pollInteraction(P.iid, key, isAlive);
+                P.text = extractText(j).trim();
+              } else {
+                P.text = extractText(j0).trim();
+              }
+              if (!P.text) throw new ApiError(500, '文字起こしの結果が空でした');
+            }
+            used.push(TRANSCRIBE_MODEL);
           } catch (e) {
-            if (isAuthError(e) || (e instanceof ApiError && e.status === 429)) throw e;
-            progress(`専用AIが使えなかったので、別のAIで文字にしています${n}…`);
-            t = await transcribeFallback(file, mime, vocab, key);
+            if (isAuthError(e) || (e instanceof ApiError && (e.status === 429 || e.status === -1))) throw e;
+            // 頼んだ処理が見つからない・送った音声が古くて消えた → 1回だけ最初から送り直す
+            const gone = e instanceof ApiError && (e.reason === 'poll' || /file|uri|expire/i.test(e.message));
+            if (attempt === 0 && gone && (P.iid || P.uri)) {
+              P.iid = null; P.uri = null; P.name = null; await save();
+              continue;
+            }
+            // 専用AIが使えないときは、ふつうのAIに音声を聞かせて文字にする
+            if (!P.uri) {
+              progress(`音声をAIに送っています${n}…（送り終わるまで開いたままにしてください）`, 'upload');
+              const f = await upload(parts[i], mime, key);
+              P.uri = f.uri; P.name = f.name; await save();
+            }
+            progress(`専用AIが使えなかったので、別のAIで文字にしています${n}…（開いたままにしてください）`, 'client');
+            P.text = (await transcribeFallback({ uri: P.uri }, mime, vocab, key)).trim();
+            P.fallback = true;
             warn = '専用の文字起こしAIが使えなかったため、ふつうのAIで文字にしました。';
-            if (!used.includes('予備のAI')) used.push('予備のAI');
+            used.push('予備のAI');
           }
-          texts.push(t.trim());
-        } finally {
-          removeFile(file, key);
         }
+        P.iid = null;
+        await save();
+        removeFile({ name: P.name }, key);
       }
-      a = texts.filter(Boolean).join('\n\n');
     }
 
+    const a = job.parts.map((P) => P.text || '').filter(Boolean).join('\n\n');
     draft = (draft || '').trim();
     if (!a && !draft) throw new Error('文字にできる内容がありませんでした');
-    let text = a || draft;
+    const base = a || draft;
+    let text = base;
 
     if (useContext) {
-      progress('文脈を見て、漢字や言葉の聞きまちがいを直しています…');
       try {
-        const r = await contextPass(a, draft, vocab, key);
-        text = r.text;
-        used.push(r.model);
-        if (r.skipped) warn = (warn ? warn + ' ' : '') + '文脈チェックの結果が短すぎたので、使いませんでした。';
+        let out = job.ctxText || '';
+        if (!out && job.ctxId) {
+          progress('文脈を見て、漢字や聞きまちがいを直しています…（閉じても大丈夫です）', 'server');
+          try { out = extractText(await pollInteraction(job.ctxId, key, isAlive)); }
+          catch (e) { if (isAuthError(e) || (e instanceof ApiError && e.status === -1)) throw e; job.ctxId = null; await save(); }
+        }
+        if (!out) {
+          progress('文脈を見て、漢字や聞きまちがいを直しています…（閉じても大丈夫です）', 'server');
+          const prompt = contextPrompt(a, draft, vocab);
+          let started = null;
+          for (const model of TEXT_MODELS) {
+            try {
+              started = await postInteraction([
+                { model, input: prompt, background: true, generation_config: { temperature: 0.2 } },
+                { model, input: prompt, background: true },
+              ], key);
+              used.push(model);
+              break;
+            } catch (e) {
+              if (isAuthError(e) || (e instanceof ApiError && e.status === 429)) throw e;
+            }
+          }
+          if (started && started.id && started.status && !DONE.test(started.status)) {
+            job.ctxId = started.id; await save();
+            try { out = extractText(await pollInteraction(job.ctxId, key, isAlive)); }
+            catch (e) { if (isAuthError(e) || (e instanceof ApiError && e.status === -1)) throw e; job.ctxId = null; out = ''; }
+          } else if (started) {
+            out = extractText(started);
+          }
+          if (!out) {
+            // サーバー側で続けてもらう形が使えないときは、ふつうの形で（このときは開いたまま）
+            progress('文脈を見て、漢字や聞きまちがいを直しています…（開いたままにしてください）', 'client');
+            const r = await generate([{ text: prompt }], key);
+            out = r.text; used.push(r.model);
+          }
+        }
+        out = tidy(out);
+        job.ctxText = out; await save();
+        if (out && notTooShort(out, base)) text = out;
+        else if (out) warn = (warn ? warn + ' ' : '') + '文脈チェックの結果が短すぎたので、使いませんでした。';
       } catch (e) {
-        if (isAuthError(e)) throw e;
+        if (isAuthError(e) || (e instanceof ApiError && e.status === -1)) throw e;
         warn = (warn ? warn + ' ' : '') + '文脈チェックはできませんでした（' + friendly(e) + '）';
       }
     }
