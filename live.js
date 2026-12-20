@@ -5,6 +5,9 @@
    返ってくる文字（途中の文字・確定した文字）を画面に出す。
    iPhoneの音声認識（Siri）は使わないので、録音と同時でも止まらない。
    1回のつながりは10分までなので、9分ごとに自動でつなぎ直す。
+   声を拾いやすくするため、送る前に
+   ・低いゴーという雑音（エアコン・机の振動など）をカットし（80Hzより下）
+   ・小さい声・遠くの声・スピーカーの声を、聞きとりやすい大きさまで持ち上げる（自動音量）
    ========================================================= */
 const Live = (() => {
   const URL_BASE = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -12,8 +15,84 @@ const Live = (() => {
   const RATE = 16000;
   const ROTATE_MS = window.__LIVE_ROTATE_MS || 9 * 60 * 1000;
 
-  /* Float32（-1〜1）の音を 16kHz の Int16 に変える（間引きながら平均をとる） */
-  function makeResampler(inRate) {
+  /* 自動音量（AGC）：16kHz の Float32 の音を、聞きとりやすい大きさにそろえる
+     - 10ミリ秒ずつ音の大きさを測る
+     - 直前の約3秒でいちばん静かだったときの大きさを「まわりの雑音」とする
+     - 雑音よりはっきり大きいときだけ「声」とみなし、声の大きさから音量の上げ幅を決める
+       （目標は -20dBFS。上げ幅は 0〜+30dB。大きい声はそのまま＝小さくはしない）
+     - 下げるときはすぐ（約0.05秒）、上げるときはゆっくり（約1〜2秒）
+     - 声がないときは上げ幅を変えない（まわりの雑音だけが大きくなるのを防ぐ）
+     - 最後に、音が割れないよう、とても大きいところだけやわらかくおさえる */
+  function makeAGC(rate = RATE, opt = {}) {
+    const BLK = Math.max(1, Math.round(rate * 0.01));        // 10ミリ秒
+    const bs = BLK / rate;                                     // 1かたまりの秒数
+    const dbOf = (x) => 20 * Math.log10(Math.max(x, 1e-9));
+    const lin = (db) => Math.pow(10, db / 20);
+    const TARGET = opt.targetDb != null ? opt.targetDb : -20;
+    const MAXG = opt.maxGainDb != null ? opt.maxGainDb : 30;
+    const MIN_SPEECH = lin(-60);                               // これより小さい音は声とみなさない
+    const SUB = Math.max(1, Math.round(0.25 / bs));            // 0.25秒ごとに、いちばん静かだった大きさを残す
+    const hist = new Array(12).fill(lin(-70));                 // 直前の3秒ぶん（はじめは静かな部屋と考える）
+    let subMin = Infinity, subN = 0;
+    const kDown = 1 - Math.exp(-bs / 0.05);                    // 下げる速さ
+    const kUp = 1 - Math.exp(-bs / 0.6);                       // 上げる速さ（ほぼ2秒で落ち着く）
+    const kLvUp = 1 - Math.exp(-bs / 0.05), kLvDown = 1 - Math.exp(-bs / 0.4);
+    const LIM = 0.7;                                           // ここから上はやわらかくおさえる
+    const st = { gainDb: opt.startGainDb || 0, floor: lin(-70), level: 0, speech: false, inDb: -120, outDb: -120 };
+    let inPow = 0, outPow = 0;                                 // メーター用（約0.1秒の平均）
+    const kMeter = 1 - Math.exp(-bs / 0.1);
+    const soft = (x) => {
+      const a = Math.abs(x);
+      if (a <= LIM) return x;
+      const y = LIM + (1 - LIM) * Math.tanh((a - LIM) / (1 - LIM));
+      return x < 0 ? -y : y;
+    };
+    const proc = (input) => {
+      const out = new Float32Array(input.length);
+      for (let o = 0; o < input.length; o += BLK) {
+        const end = Math.min(input.length, o + BLK);
+        let s = 0, pk = 0;
+        for (let i = o; i < end; i++) { s += input[i] * input[i]; pk = Math.max(pk, Math.abs(input[i])); }
+        const pow = s / (end - o);
+        const r = Math.sqrt(pow);
+        // まわりの雑音の大きさ（直前の約3秒でいちばん静かだったとき）
+        subMin = Math.min(subMin, Math.max(r, 1e-6));
+        if (++subN >= SUB) { hist.shift(); hist.push(subMin); subMin = Infinity; subN = 0; }
+        st.floor = Math.min(subMin, ...hist);
+        st.speech = r > MIN_SPEECH && r > st.floor * 2.5;
+        let g0 = st.gainDb;
+        if (st.speech) {
+          const p = st.level ? st.level : pow;
+          st.level = p + (pow > p ? kLvUp : kLvDown) * (pow - p);
+          const want = Math.max(0, Math.min(MAXG, TARGET - dbOf(Math.sqrt(st.level))));
+          st.gainDb += (want - st.gainDb) * (want < st.gainDb ? kDown : kUp);
+        }
+        // 声でなくても、急に大きな音が来たら、割れないようにその場ですぐ下げる（とがったところが -3dBFS まで。
+        // それより少し上は、最後のやわらかいおさえ（soft）にまかせる。机をたたいた音などで上げ幅が消えすぎないように）
+        const over = dbOf(pk) + Math.max(g0, st.gainDb) - (-3);
+        if (over > 0) { st.gainDb = Math.max(0, Math.max(g0, st.gainDb) - over); g0 = Math.min(g0, st.gainDb); }
+        // かたまりの中で上げ幅をなめらかに変える
+        const ga = lin(g0), gb = lin(st.gainDb), n = end - o;
+        let so = 0;
+        for (let i = o; i < end; i++) {
+          const g = ga + (gb - ga) * ((i - o + 1) / n);
+          const y = soft(input[i] * g);
+          out[i] = y; so += y * y;
+        }
+        inPow += (pow - inPow) * kMeter;
+        outPow += (so / n - outPow) * kMeter;
+      }
+      st.inDb = dbOf(Math.sqrt(inPow));
+      st.outDb = dbOf(Math.sqrt(outPow));
+      return out;
+    };
+    proc.state = st;
+    return proc;
+  }
+
+  /* Float32（-1〜1）の音を 16kHz の Int16 に変える（間引きながら平均をとる）
+     post：Int16 にする前に、16kHz の Float32 の音に手を加えるもの（自動音量など） */
+  function makeResampler(inRate, post) {
     const ratio = inRate / RATE;
     let pos = 0;          // 次に取り出す位置（入力の何サンプル目か。前のかたまりからの続き）
     let carry = [];       // 前のかたまりの使い残し
@@ -30,9 +109,10 @@ const Live = (() => {
       const used = Math.floor(pos);
       carry = Array.from(buf.subarray(used));
       pos -= used;
-      const pcm = new Int16Array(out.length);
-      for (let i = 0; i < out.length; i++) {
-        const v = Math.max(-1, Math.min(1, out[i]));
+      const f = post ? post(Float32Array.from(out)) : out;
+      const pcm = new Int16Array(f.length);
+      for (let i = 0; i < f.length; i++) {
+        const v = Math.max(-1, Math.min(1, f[i]));
         pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
       }
       return pcm;
@@ -82,20 +162,29 @@ const Live = (() => {
   }
 
   /* 録音中ずっと動く本体
-     ctx：AudioContext（ボタンを押した直後に作ったもの）、stream：マイクの音 */
-  function start({ ctx, stream, key, vocab, onInterim, onFinal, onFail, onStatus }) {
+     ctx：AudioContext（ボタンを押した直後に作ったもの）、stream：マイクの音
+     onLevel：音の大きさを 1秒に約10回知らせる（{ inDb：マイクの音, outDb：AIに送る音, gainDb：上げ幅 }） */
+  function start({ ctx, stream, key, vocab, onInterim, onFinal, onFail, onStatus, onLevel }) {
     const st = { running: true, sess: null, old: null, fails: 0, startedAt: Date.now(), anyText: false };
-    const resample = makeResampler(ctx.sampleRate);
+    const agc = makeAGC(RATE);
+    st.agc = agc.state;
+    const resample = makeResampler(ctx.sampleRate, agc);
     const src = ctx.createMediaStreamSource(stream);
+    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 80; hp.Q.value = 0.7;   // 低いゴーという雑音をカット
     const proc = ctx.createScriptProcessor(4096, 1, 1);
     const mute = ctx.createGain(); mute.gain.value = 0;   // 音は鳴らさない
-    src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+    src.connect(hp); hp.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
 
     let pending = [];
     let pendingLen = 0;
+    let lastLevel = 0;
     proc.onaudioprocess = (e) => {
       if (!st.running) return;
       const pcm = resample(e.inputBuffer.getChannelData(0));
+      if (onLevel && Date.now() - lastLevel >= 80) {
+        lastLevel = Date.now();
+        try { onLevel({ inDb: agc.state.inDb, outDb: agc.state.outDb, gainDb: agc.state.gainDb }); } catch (err) {}
+      }
       pending.push(pcm); pendingLen += pcm.length;
       if (pendingLen >= 1600) {   // 約0.1秒ずつ送る
         const all = new Int16Array(pendingLen);
@@ -142,7 +231,7 @@ const Live = (() => {
 
     function cleanup() {
       clearInterval(st.rotTimer);
-      try { proc.onaudioprocess = null; src.disconnect(); proc.disconnect(); mute.disconnect(); } catch (e) {}
+      try { proc.onaudioprocess = null; src.disconnect(); hp.disconnect(); proc.disconnect(); mute.disconnect(); } catch (e) {}
     }
     st.stop = () => {
       if (!st.running) return;
@@ -153,5 +242,5 @@ const Live = (() => {
     return st;
   }
 
-  return { start, makeResampler, MODEL };
+  return { start, makeResampler, makeAGC, MODEL };
 })();
