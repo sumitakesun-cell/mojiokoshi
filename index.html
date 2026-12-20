@@ -38,6 +38,10 @@
     .empty .big { font-size: 44px; display: block; margin-bottom: 6px; }
     .empty .hint { font-size: 13px; margin-top: 14px; }
 
+    input.title { width: 100%; font: inherit; font-size: 18px; font-weight: 600; border: none; border-bottom: 1px solid var(--line);
+      background: transparent; padding: 6px 2px; margin: 0 0 6px; color: var(--text); border-radius: 0; }
+    input.title:focus { outline: none; border-bottom-color: var(--blue); }
+    .ttl { font-size: 18px; font-weight: 600; padding: 6px 2px; }
     .meta { color: var(--sub); font-size: 13px; margin: 2px 2px 10px; }
     .sec { font-size: 13px; color: var(--sub); margin: 16px 4px 6px; display: flex; align-items: center; gap: 6px; }
     .sec .grow { flex: 1; }
@@ -86,6 +90,8 @@
     .timer.on { color: var(--accent); font-weight: 600; }
     .timer.on::before { content: "● "; animation: blink 1s infinite; }
     @keyframes blink { 50% { opacity: .2; } }
+    .meter { height: 6px; background: #eceef2; border-radius: 3px; overflow: hidden; margin: 0 auto 8px; max-width: 220px; }
+    .meterBar { height: 100%; width: 0; background: linear-gradient(90deg, #34c759, #34c759 70%, #ff9f0a 85%, #e5383b); transition: width .08s linear; }
     .opt { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; color: var(--sub); margin-top: 6px; }
     .opt input { width: 18px; height: 18px; }
 
@@ -131,6 +137,7 @@
 
   <footer id="footer">
     <div class="timer" id="timer"></div>
+    <div class="meter" id="meter" hidden><div class="meterBar" id="meterBar"></div></div>
     <div class="bar">
       <div class="side">
         <button class="tbtn" id="btnCopy" disabled><span class="i">📋</span>コピー</button>

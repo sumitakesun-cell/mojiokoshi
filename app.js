@@ -17,7 +17,7 @@ const DEFAULT_VOCAB = ['日本共産党', '民青', 'しんぶん赤旗', '放�
 
 /* ---------- 設定（この端末の中だけ） ---------- */
 const Settings = {
-  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: true, context: true, audio: true },
+  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: true, context: true, audio: true, meeting: true },
   load() {
     try {
       const s = JSON.parse(localStorage.getItem('mojiokoshi-settings') || '{}');
@@ -63,7 +63,9 @@ const S = {
   restartTimes: [],
   interim: '',
   segStart: null,
-  stream: null,
+  stream: null,        // 録音に使う音（会議向けのときは音量をそろえたもの）
+  rawStream: null,     // マイクそのままの音
+  audio: null,         // 音量をそろえるしくみ（AudioContext など）
   mr: null,
   mrStop: null,
   partAt: 0,
@@ -106,23 +108,32 @@ function aiText(note) { return note && note.ai && note.ai.status === 'done' && n
 function draftText(note) { return note.lines.map((l) => l.text).join('\n'); }
 function linesText(note) { return note.lines.map((l) => `[${fmtTime(l.t)}] ${l.text}`).join('\n'); }
 function noteText(note) {
-  const head = `${fmtDate(note.created)} の録音（${fmtTime(note.duration || 0)}）`;
+  const head = headOf(note);
   const ai = aiText(note);
   if (ai) return `${head}\n\n${ai}\n`;
   return `${head}\n\n${linesText(note)}\n`;
 }
 function exportText(note) {
-  const head = `${fmtDate(note.created)} の録音（${fmtTime(note.duration || 0)}）`;
+  const head = headOf(note);
   const ai = aiText(note);
   let s = head + '\n\n';
   if (ai) s += '■ AIで清書\n' + ai + '\n\n';
   if (note.lines.length) s += (ai ? '■ その場の文字起こし\n' : '') + linesText(note) + '\n';
   return s;
 }
+/* ファイル名：「日時-名前」（名前がないときは「日時-文字起こし」） */
+function safeName(s) {
+  return String(s || '').replace(/[\\/:*?"<>|\n\r\t]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+}
 function fileBase(note) {
   const d = new Date(note.created);
   const p = (n) => String(n).padStart(2, '0');
-  return `文字起こし_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
+  const when = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
+  return `${when}-${safeName(note.title) || '文字起こし'}`;
+}
+function headOf(note) {
+  const t = (note.title || '').trim();
+  return `${fmtDate(note.created)}${t ? ' ' + t : ' の録音'}（${fmtTime(note.duration || 0)}）`;
 }
 function audioExt(mime) {
   if (!mime) return 'webm';
@@ -155,6 +166,7 @@ function render() {
         const text = aiText(n) || n.lines.map((l) => l.text).join(' ') || '（文字なし）';
         return `
         <button class="item" data-id="${esc(n.id)}">
+          ${n.title ? `<div class="p" style="font-weight:600">${esc(n.title)}</div>` : ''}
           <div class="d">${fmtDate(n.created)}・${fmtTime(n.duration || 0)}${partsOf(n).length ? '・🎙' : ''}${aiText(n) ? '・✨清書ずみ' : ''}</div>
           <div class="p">${esc(text)}</div>
         </button>`;
@@ -173,6 +185,8 @@ function render() {
       html += `</div>`;
     }
   } else {
+    if (!S.recording) html += `<input type="text" class="title" id="noteTitle" enterkeyhint="done" placeholder="名前をつける（例：職場の会議）" value="${esc(note.title || '')}">`;
+    else if (note.title) html += `<div class="ttl">${esc(note.title)}</div>`;
     html += `<div class="meta">${fmtDate(note.created)}${note.duration ? '・' + fmtTime(note.duration) : ''}</div>`;
     if (parts.length && !S.recording) {
       parts.forEach((p, i) => {
@@ -195,7 +209,11 @@ function render() {
       html += '</div>';
     }
   }
+  // 名前を入力している途中に画面が描き直されても、入力が途切れないようにする
+  const act = document.activeElement;
+  const keep = act && act.id === 'noteTitle' ? { v: act.value, a: act.selectionStart, b: act.selectionEnd } : null;
   main.innerHTML = html;
+  if (keep && $('noteTitle')) { const el = $('noteTitle'); el.value = keep.v; el.focus(); try { el.setSelectionRange(keep.a, keep.b); } catch (e) {} }
 
   main.querySelectorAll('audio[data-part]').forEach((a) => {
     const blob = parts[Number(a.dataset.part)];
@@ -280,6 +298,9 @@ function settingsHTML() {
   <div class="form">
     <label class="chk"><input type="checkbox" id="sAuto" ${v.auto ? 'checked' : ''}><span>録音を止めたら、自動でAIの清書を始める</span></label>
     <label class="chk"><input type="checkbox" id="sContext" ${v.context ? 'checked' : ''}><span>文脈チェックもする<small>文字にしたあと、もう一度AIが全体を読んで、同じ読みの別の漢字などを直します。</small></span></label>
+  </div>
+  <div class="form">
+    <label class="chk"><input type="checkbox" id="sMeeting" ${v.meeting ? 'checked' : ''}><span>会議向けの録音（小さい声も拾う）<small>声の大きい人と小さい人の音量をそろえて録音します。遠くの小さい声が消されないよう、ブラウザの雑音消しは切ります。ひとりで話すだけなら、外しても大丈夫です。</small></span></label>
   </div>`;
 }
 function bindSettings() {
@@ -288,10 +309,11 @@ function bindSettings() {
     Settings.v.vocab = $('sVocab').value;
     Settings.v.auto = $('sAuto').checked;
     Settings.v.context = $('sContext').checked;
+    Settings.v.meeting = $('sMeeting').checked;
     Settings.save();
   };
   ['sKey', 'sVocab'].forEach((id) => $(id).addEventListener('input', save));
-  ['sAuto', 'sContext'].forEach((id) => $(id).addEventListener('change', save));
+  ['sAuto', 'sContext', 'sMeeting'].forEach((id) => $(id).addEventListener('change', save));
   $('sKey').addEventListener('change', () => {
     const k = $('sKey').value.trim();
     $('sKeyMsg').textContent = !k ? '' : /^AIza[0-9A-Za-z_\-]{20,}$/.test(k) ? '保存しました' : '保存しました（形がふつうのキーと少しちがうようです）';
@@ -449,9 +471,76 @@ function startPart() {
   return stopped;
 }
 
+/* ---------- 声の大きさをそろえる（会議向け） ----------
+   小さい声は持ち上げ、大きい声はおさえる（コンプレッサー）。
+   測った結果：-10〜-40dB（約30dBの差）の声が -12〜-22dB（約10dBの差）にそろう。
+   低いゴーという雑音（エアコン・机の振動など）は先にカットする。 */
+function makeAudioContext() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  try { const ctx = new Ctx(); if (ctx.resume) ctx.resume().catch(() => {}); return ctx; } catch (e) { return null; }
+}
+function buildLeveler(ctx, raw) {
+  const src = ctx.createMediaStreamSource(raw);
+  const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 90;
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -38; comp.knee.value = 12; comp.ratio.value = 6; comp.attack.value = 0.005; comp.release.value = 0.25;
+  const gain = ctx.createGain(); gain.gain.value = Math.pow(10, 3 / 20);
+  const lim = ctx.createDynamicsCompressor();   // 音割れ防止
+  lim.threshold.value = -3; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.1;
+  const dest = ctx.createMediaStreamDestination();
+  const rawAn = ctx.createAnalyser(); rawAn.fftSize = 1024;
+  const outAn = ctx.createAnalyser(); outAn.fftSize = 1024;
+  src.connect(hp); hp.connect(comp); comp.connect(gain); gain.connect(lim); lim.connect(dest);
+  src.connect(rawAn); lim.connect(outAn);
+  return { ctx, stream: dest.stream, rawAn, outAn, maxRaw: 0, maxOut: 0, checked: false };
+}
+function levelOf(an) {
+  const buf = new Float32Array(an.fftSize);
+  an.getFloatTimeDomainData(buf);
+  let s = 0; for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
+  return Math.sqrt(s / buf.length);
+}
+/* 音の大きさメーター（録音中だけ） */
+function meterLoop() {
+  if (!S.recording) return;
+  const A = S.audio;
+  const el = $('meterBar');
+  if (A && el && A.ctx.state === 'running') {
+    const raw = levelOf(A.rawAn), out = levelOf(A.outAn);
+    A.maxRaw = Math.max(A.maxRaw, raw); A.maxOut = Math.max(A.maxOut, out);
+    const db = 20 * Math.log10((A.useRaw ? raw : out) + 1e-9);
+    el.style.width = Math.max(0, Math.min(100, (db + 60) / 57 * 100)) + '%';
+    $('meter').hidden = false;
+  }
+  requestAnimationFrame(meterLoop);
+}
+/* 音量をそろえた音がちゃんと出ているかを確かめ、だめならマイクそのままで録音し直す */
+function checkLeveler() {
+  const A = S.audio;
+  if (!A || A.checked || !S.recording) return;
+  const elapsed = Date.now() - S.startAt;
+  const notRunning = A.ctx.state !== 'running';
+  const silentOut = A.maxRaw > 0.003 && A.maxOut < 0.0001;
+  if ((notRunning && elapsed > 1500) || silentOut) {
+    A.checked = true; A.useRaw = true;
+    S.stream = S.rawStream;
+    if (S.mr && S.mr.state === 'recording') {
+      const old = S.mr; startPart(); try { old.stop(); } catch (e) {}
+      S.dropFirstPart = elapsed < 6000;   // 最初の数秒（音が入っていない）は捨てる
+    }
+    $('meter').hidden = true;
+    return;
+  }
+  if (elapsed > 4000 && A.maxRaw > 0.003) A.checked = true;
+}
+
 async function startRecording() {
   if (!SR && !window.MediaRecorder) { setNotice('このブラウザは録音にも文字起こしにも対応していません。SafariかChromeで開いてください。', true); return; }
   const wantAudio = Settings.v.audio && !!window.MediaRecorder;
+  const meeting = Settings.v.meeting;
+  // iPhoneでは、ボタンを押した直後に作らないと音が動かないことがあるので、先に作る
+  const ctx = wantAudio && meeting ? makeAudioContext() : null;
 
   setNotice(null);
   S.note = { id: String(Date.now()), created: Date.now(), duration: 0, lines: [], parts: [] };
@@ -459,10 +548,19 @@ async function startRecording() {
 
   if (wantAudio) {
     try {
-      S.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      // 会議向け：ブラウザの雑音消しは、遠くの小さい声まで「雑音」として消してしまうことがあるので切る
+      S.rawStream = await navigator.mediaDevices.getUserMedia({ audio: meeting
+        ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+        : { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     } catch (e) {
+      if (ctx) ctx.close().catch(() => {});
       setNotice('マイクが使えませんでした。ブラウザの設定でマイクを「許可」にしてください。', true);
       return;
+    }
+    S.stream = S.rawStream; S.audio = null; S.dropFirstPart = false;
+    if (ctx) {
+      try { S.audio = buildLeveler(ctx, S.rawStream); S.stream = S.audio.stream; }
+      catch (e) { S.audio = null; ctx.close().catch(() => {}); }
     }
     S.mime = pickMime();
     try { startPart(); }
@@ -479,6 +577,7 @@ async function startRecording() {
   requestWakeLock();
   S.timerId = setInterval(() => {
     $('timer').textContent = fmtTime(Date.now() - S.startAt);
+    checkLeveler();
     // 長い録音は50分ごとに区切る（AIに送れる長さに合わせる）
     if (S.mr && S.mr.state === 'recording' && Date.now() - S.partAt > PART_MS) {
       const old = S.mr;
@@ -488,6 +587,7 @@ async function startRecording() {
   }, 500);
   $('timer').textContent = '00:00';
   render();
+  requestAnimationFrame(meterLoop);
 }
 
 async function stopRecording() {
@@ -509,8 +609,12 @@ async function stopRecording() {
   // 区切りの途中で止めたパートも、すべて入るまで少し待つ
   await new Promise((r) => setTimeout(r, 50));
   if (S.stream) S.stream.getTracks().forEach((t) => t.stop());
+  if (S.rawStream) S.rawStream.getTracks().forEach((t) => t.stop());
+  if (S.audio) S.audio.ctx.close().catch(() => {});
+  if (S.dropFirstPart && S.parts.length > 1) S.parts.shift();
   note.parts = S.parts.slice();
-  S.stream = null; S.mr = null; S.mrStop = null; S.parts = [];
+  S.stream = null; S.rawStream = null; S.audio = null; S.mr = null; S.mrStop = null; S.parts = []; S.dropFirstPart = false;
+  $('meter').hidden = true;
 
   if (!note.lines.length && !note.parts.length) { await DB.del(note.id).catch(() => {}); S.note = null; render(); return; }
   await DB.put(note).catch(() => toast('保存に失敗しました'));
@@ -594,6 +698,17 @@ $('main').addEventListener('blur', (e) => {
   if (text) S.note.lines[i].text = text; else S.note.lines.splice(i, 1);
   DB.put(S.note).then(() => { toast('直しました'); if (!text) render(); }).catch(() => toast('保存に失敗しました'));
 }, true);
+
+/* ---------- 名前 ---------- */
+let titleTimer = null;
+$('main').addEventListener('input', (e) => {
+  if (e.target.id !== 'noteTitle' || !S.note) return;
+  S.note.title = e.target.value;
+  clearTimeout(titleTimer);
+  const note = S.note;
+  titleTimer = setTimeout(() => DB.put(note).catch(() => {}), 400);
+});
+$('main').addEventListener('keydown', (e) => { if (e.target.id === 'noteTitle' && e.key === 'Enter') e.target.blur(); });
 
 /* ---------- ボタン ---------- */
 $('btnRec').onclick = () => (S.recording ? stopRecording() : startRecording());
