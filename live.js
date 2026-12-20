@@ -177,7 +177,15 @@ const Live = (() => {
         if (v && v.resumable != null) ev.resumption.resumable = v.resumable;
       } else if (key === 'usageMetadata' || key === 'usage_metadata') ev.usage = Object.keys(v || {});
       else if (key === 'error') ev.error = cut200(v);
-      else top[key] = cut200(v);
+      else {
+        // 声の始まり・終わりの目印（voiceActivity）は、見やすいように va にも短く書く（type：種類、off：音の中の位置）
+        if ((key === 'voiceActivity' || key === 'voice_activity') && v && typeof v === 'object') {
+          const off = v.audioOffset != null ? v.audioOffset : v.audio_offset;
+          ev.va = { type: String(v.type != null ? v.type : '').slice(0, 40) };
+          if (off != null) ev.va.off = String(off).slice(0, 40);
+        }
+        top[key] = cut200(v);
+      }
     });
     if (Object.keys(top).length) ev.top = top;
     return ev;

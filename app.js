@@ -15,7 +15,7 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
 // パソコンのChrome・Edgeなら、画面共有を使ってパソコンで流れている音（オンライン会議など）を直接録れる
 const canCapturePC = !isIOS && !/Android/i.test(navigator.userAgent) &&
   !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
-const VERSION = '2026-12-20o';
+const VERSION = '2026-12-20p';
 /* 録音中の文字起こしをどちらでするか：'ai'（GoogleのAI）/'device'（端末の音声認識） */
 function liveEngine() {
   const e = Settings.v.liveEngine || 'auto';
@@ -496,87 +496,49 @@ function commitLine(text) {
 }
 
 /* GoogleのAIから届いた「確定した文字」を書きこむ
-   AIは、同じ話の続きや直したものを「それまでの全部」としてもう一度送ってくることがある
-   （例：「長男。」→「長男。〇〇。デルタで。」→「長男。\nデルタで。」）。
-   そのまま1行ずつ足すと同じ文がくり返し並ぶので、前の行の続き・直しなら、その行を書きかえる。
-   くらべるのは、この録音でAIが書いた最後の行だけ（端末の音声認識の行とはくらべない）。 */
+   AIの確定した文字は、ひとつの発言ごとに1つずつ届く（前の分をふくまない。実機の診断ログで確かめた）。
+   だから、届いたものはそのまま新しい1行にする。前の行とくらべて書きかえたり、まとめたりはしない
+   （同じ「はい。」が2回届いたら、2行になる）。 */
 const squash = (x) => String(x || '').replace(/\s+/g, '');
-function samePrefix(a, b) { let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++; return i; }
-function sameSuffix(a, b, max) { let i = 0; while (i < max && a[a.length - 1 - i] === b[b.length - 1 - i]) i++; return i; }
-// 新しい文字が、前の行の続き・直しかどうか
-function isRevision(oldText, newText) {
-  const a = squash(oldText), b = squash(newText);
-  if (!a || !b) return false;
-  if (b.startsWith(a)) return true;                       // 続き（前の行＋新しい分）
-  if (a.startsWith(b)) return false;                      // 前の行の頭だけ → 行を短くはしない（言った言葉を消さない）
-  const p = samePrefix(a, b);
-  if (p < 3) return false;
-  // 前半が同じ＝直したもの。ただし短い行で、出だしの数文字が同じだけ（「それでは…」など）なら、べつの文とみなす
-  if (p >= a.length * 0.5 && (p >= 6 || a.length - p <= 2)) return true;
-  // 前の行の頭と終わりだけが残り、まんなかが消えた（まちがって出た文字をAIが取り消したときなど）
-  const q = sameSuffix(a, b, Math.min(a.length, b.length) - p);
-  return q >= 2 && b.length < a.length && p + q === b.length;
+/* AIの「途中の文字」は、言葉のあいだに空白が入って届く（例：「え、今 現在 11 時 30 分で ござい ます。」）。
+   日本語の文字のとなりにある空白を取りのぞく（日本語どうし・日本語と数字／英字／記号のあいだ）。
+   英語の言葉どうしのあいだの空白（「Claude Code」）は残す。改行はさわらない。確定した文字には使わない。 */
+const JP_CHAR = /[\u3001-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF01-\uFFEF]/;
+function tidySpaces(text) {
+  return String(text || '').replace(/(\S)[ \t\u3000]+(?=(\S))/g, (m, a, b) => (JP_CHAR.test(a) || JP_CHAR.test(b) ? a : m));
 }
 /* AIが「よく出る言葉」の一覧をそのまま書いたところを取りのぞく（live.js）。
    AIに渡していないときも、設定の言葉をぜんぶ使って取りのぞく。partial：途中の文字のとき true */
 function stripEcho(text, partial) {
   return Live.stripVocabEcho(text, Settings.vocabList(), partial);
 }
+const LEFTOVER_MS = 3000;   // 止めたときの「途中の文字」を、直前の確定した文字とくらべる長さ
 // leftover：録音を止めたときに残っていた「途中の文字」のとき true
-// raw：AIから届いたままの文字（一覧を取りのぞく前）。前の行の続き・直しかどうかは、届いたままの文字でもくらべる
-// 返すもの：どうしたか（診断ログ用）{ d: 'new-line' | 'replace' | 'dropped-empty' | 'dropped-empty-removed-line' | 'dropped-leftover' | 'no-note', old: 書きかえる前の行 }
-function commitLiveFinal(text, leftover, raw) {
+// 返すもの：どうしたか（診断ログ用）{ d: 'new-line' | 'dropped-empty' | 'dropped-leftover' | 'no-note' }
+//   new-line：新しい行にした（lineT：行の時刻）／dropped-empty：言葉の一覧を取りのぞいたら何も残らなかった
+//   dropped-leftover：止めたときの途中の文字が、直前に確定した行と同じだった（old：その行、age：確定からのミリ秒）
+function commitLiveFinal(text, leftover) {
   text = (text || '').trim();
-  raw = raw != null ? String(raw).trim() : text;
   const segT = S.segStart;
   S.segStart = null;
   if (!S.note) return { d: 'no-note' };
-  const lines = S.note.lines;
-  const last = S.liveLine && lines[lines.length - 1] === S.liveLine ? S.liveLine : null;
-  if (!text) {
-    // 取りのぞいたら何も残らなかった（AIが言葉の一覧だけを書いた）→ 行を足さない。
-    // 前の行が、その一覧の書きかけだったとき（届いたままの文字では前の行の続き）は、その行も消す
-    if (raw && last && S.liveRaw && isRevision(S.liveRaw, raw)) {
-      const old = last.text;
-      lines.pop(); S.liveLine = null; S.liveRaw = '';
-      DB.put(S.note).catch(() => {});
-      return { d: 'dropped-empty-removed-line', old };
-    }
-    return { d: 'dropped-empty' };
+  if (!text) return { d: 'dropped-empty' };   // AIが言葉の一覧だけを書いた → 行を足さない
+  if (leftover) {
+    // いま確定したばかりの発言（3秒以内）と同じ、またはその終わりの部分なら、同じ文を2回書かない。
+    // それ以外は、まだ確定していなかった本当の発言なので、行にする
+    const f = S.liveLast, age = f ? Date.now() - f.at : 0;
+    if (f && age <= LEFTOVER_MS && squash(f.text).endsWith(squash(text))) return { d: 'dropped-leftover', old: f.text, age };
   }
-  // 途中の文字が、行を言い直している途中（行より短い）なら、何もしない（同じ文を足さない・行を短くしない）
-  if (leftover && last) {
-    const a = squash(last.text), b = squash(text);
-    if (a.startsWith(b) || (b.length < a.length && isRevision(last.text, text))) return { d: 'dropped-leftover', old: last.text };
-  }
-  let res;
-  if (last && (isRevision(last.text, text) || (!leftover && S.liveRaw && isRevision(S.liveRaw, raw)))) {
-    res = { d: 'replace', old: last.text };
-    last.text = text;                                     // 時刻は最初のときのまま
-  } else {
-    const t = segT != null ? segT : Date.now() - S.startAt;
-    S.liveLine = { t, text };
-    lines.push(S.liveLine);
-    res = { d: 'new-line', lineT: t };
-  }
-  S.liveRaw = raw;
+  const t = segT != null ? segT : Date.now() - S.startAt;
+  S.note.lines.push({ t, text });
+  if (!leftover) S.liveLast = { text, at: Date.now() };
   if (S.recording) S.note.duration = Date.now() - S.startAt;
   DB.put(S.note).catch(() => {});
-  return res;
+  return { d: 'new-line', lineT: t };
 }
-// 途中の文字のうち、まだ行に書かれていない分（AIの行の続きなら、その続きの分だけ）
+// 画面に出す途中の文字（そのまま出す。確定した文字が届くと、途中の文字は空になる）
 function interimShown() {
-  const it = (S.interim || '').trim();
-  const lines = S.note ? S.note.lines : [];
-  const last = S.engine === 'ai' && S.liveLine && lines[lines.length - 1] === S.liveLine ? S.liveLine : null;
-  if (!it || !last) return it;
-  const a = squash(last.text), b = squash(it);
-  if (!a) return it;
-  if (!b.startsWith(a)) return a.startsWith(b) || isRevision(last.text, it) ? '' : it;   // 行を直している途中 → 出さない（確定すると行が書きかわる）
-  // 空白・改行をとばしながら、行と同じ分を前から取りのぞく
-  let k = 0, i = 0;
-  while (i < it.length && k < a.length) { if (!/\s/.test(it[i])) k++; i++; }
-  return it.slice(i).trim();
+  return (S.interim || '').trim();
 }
 
 function startRecognition() {
@@ -787,19 +749,20 @@ function startLive() {
       onInterim: (raw) => {
         if (!S.recording) return;
         const st = stripEcho(raw, true);  // 先に言葉の一覧を取りのぞく
-        const t = fixText(st);            // 置きかえ辞書で直す（止めたときは、このまま行にする）
+        const td = tidySpaces(st);        // 言葉のあいだの空白を取りのぞく（途中の文字だけ）
+        const t = fixText(td);            // 置きかえ辞書で直す（止めたときは、このまま行にする）
         if (t.trim() && S.segStart == null) S.segStart = Date.now() - S.startAt;
         S.interim = t;
         updateInterim();
-        // fx：置きかえ辞書で直したあとの文字（変わったときだけ）
-        if (log) { const ev = { k: 'interim', raw, shown: interimShown() }; if (st !== raw) ev.strip = st; if (t !== st) ev.fx = t; Diag.add(log, ev); }
+        // shown：画面に出した文字（空白を取りのぞき、置きかえ辞書で直したあと）。fx：置きかえ辞書で直したあとの文字（変わったときだけ）
+        if (log) { const ev = { k: 'interim', raw, shown: interimShown() }; if (st !== raw) ev.strip = st; if (t !== td) ev.fx = t; Diag.add(log, ev); }
       },
       onFinal: (raw) => {
         const st = stripEcho(raw, false); // 先に言葉の一覧を取りのぞき、
-        const t = fixText(st);            // 置きかえ辞書で直してから、前の行とくらべる（届いたままの文字 raw は直さない）
+        const t = fixText(st);            // 置きかえ辞書で直してから、新しい行にする（確定した文字の空白はさわらない）
         if (t.trim() && S.segStart == null && S.recording) S.segStart = Date.now() - S.startAt;
         const at = log ? performance.now() : 0;
-        const res = commitLiveFinal(t, false, raw);
+        const res = commitLiveFinal(t, false);
         S.interim = '';
         if (S.recording) render();
         // ms：行にして画面を描き直すのにかかった長さ（長いと、そのあいだ音が止まることがある）
@@ -921,7 +884,7 @@ async function startRecording() {
 
   setNotice(null);
   S.note = { id: String(Date.now()), created: Date.now(), duration: 0, lines: [], parts: [] };
-  S.interim = ''; S.segStart = null; S.restartTimes = []; S.srEndedAt = 0; S.parts = []; S.quietSince = 0; S.liveLine = null; S.liveRaw = '';
+  S.interim = ''; S.segStart = null; S.restartTimes = []; S.srEndedAt = 0; S.parts = []; S.quietSince = 0; S.liveLast = null;
 
   S.live = null; S.liveCtx = null;
   if (wantAudio || useLive) {
