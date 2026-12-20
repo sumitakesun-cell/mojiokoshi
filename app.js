@@ -15,7 +15,7 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
 // パソコンのChrome・Edgeなら、画面共有を使ってパソコンで流れている音（オンライン会議など）を直接録れる
 const canCapturePC = !isIOS && !/Android/i.test(navigator.userAgent) &&
   !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
-const VERSION = '2026-12-20n';
+const VERSION = '2026-12-20o';
 /* 録音中の文字起こしをどちらでするか：'ai'（GoogleのAI）/'device'（端末の音声認識） */
 function liveEngine() {
   const e = Settings.v.liveEngine || 'auto';
@@ -597,6 +597,7 @@ function startRecognition() {
     }
     if ((finals.length || interim) && S.segStart == null) S.segStart = Date.now() - S.startAt;
     const hadFinal = finals.length > 0;
+    if (hadFinal) { rec._gotFinal = true; Diag.add(S.diag, { k: 'sr-final', text: finals.join(' / ') }); }
     finals.forEach((f) => commitLine(fixText(f)));   // 置きかえ辞書で直してから書く
     if (hadFinal && interim) S.segStart = Date.now() - S.startAt;
     S.interim = fixText(interim);                    // 途中の文字も直しておく（止めたときは、このまま行にする）
@@ -605,6 +606,7 @@ function startRecognition() {
 
   rec.onerror = (e) => {
     const err = e.error;
+    Diag.add(S.diag, { k: 'sr-error', err });
     if (err === 'no-speech' || err === 'aborted') return;
     if (err === 'not-allowed' || err === 'service-not-allowed') {
       if (S.useTrack && S.stream) { S.useTrack = false; return; }
@@ -624,6 +626,7 @@ function startRecognition() {
   };
 
   rec.onend = () => {
+    S.srEndedAt = Date.now();
     if (S.interim) { commitLine(S.interim); S.interim = ''; render(); }
     if (S.rec !== rec) return;
     if (!S.recording) { S.recActive = false; return; }
@@ -631,11 +634,14 @@ function startRecognition() {
     const now = Date.now();
     S.restartTimes = S.restartTimes.filter((t) => now - t < 10000);
     S.restartTimes.push(now);
-    const wait = S.restartTimes.length > 5 ? 1500 : 150;
+    const wait = S.restartTimes.length > 5 ? 1500 : 0;   // すぐ再開する（待つと、その間の声を聞きのがす）
+    Diag.add(S.diag, { k: 'sr-end', wait, gotFinal: !!rec._gotFinal, sinceStart: rec._startedAt ? now - rec._startedAt : null });
     setTimeout(() => { if (S.recording && S.rec === rec) startRecognition(); }, wait);
   };
 
   rec.onstart = () => {
+    rec._startedAt = Date.now();
+    Diag.add(S.diag, { k: 'sr-start', gap: S.srEndedAt ? rec._startedAt - S.srEndedAt : null });
     S.recActive = true;
     if (S.notice && !S.notice.err) setNotice(null);
   };
@@ -915,7 +921,7 @@ async function startRecording() {
 
   setNotice(null);
   S.note = { id: String(Date.now()), created: Date.now(), duration: 0, lines: [], parts: [] };
-  S.interim = ''; S.segStart = null; S.restartTimes = []; S.parts = []; S.quietSince = 0; S.liveLine = null; S.liveRaw = '';
+  S.interim = ''; S.segStart = null; S.restartTimes = []; S.srEndedAt = 0; S.parts = []; S.quietSince = 0; S.liveLine = null; S.liveRaw = '';
 
   S.live = null; S.liveCtx = null;
   if (wantAudio || useLive) {
