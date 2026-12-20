@@ -151,7 +151,8 @@ const Live = (() => {
     const ws = new WebSocket(`${URL_BASE}?key=${encodeURIComponent(key)}`);
     const sess = { ws, ready: false, gotText: false, closed: false, queue: [] };
     ws.onopen = () => {
-      const tr = { languageCodes: ['ja-JP'], mode: 'SMART' };
+      // 聞こえたとおりに書く（VERBATIM）。SMART（読みやすく整える）は、言っていない言葉に書きかえることがあったのでやめた
+      const tr = { languageCodes: ['ja-JP'], mode: 'VERBATIM' };
       if (vocab && vocab.length) tr.customVocabulary = vocab.slice(0, 300);
       ws.send(JSON.stringify({ setup: { model: MODEL, generationConfig: { responseModalities: ['TEXT'] }, inputAudioTranscription: tr } }));
       sess.ready = true;
