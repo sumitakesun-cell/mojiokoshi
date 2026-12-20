@@ -15,7 +15,7 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
 // パソコンのChrome・Edgeなら、画面共有を使ってパソコンで流れている音（オンライン会議など）を直接録れる
 const canCapturePC = !isIOS && !/Android/i.test(navigator.userAgent) &&
   !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
-const VERSION = '2026-12-20l';
+const VERSION = '2026-12-20n';
 /* 録音中の文字起こしをどちらでするか：'ai'（GoogleのAI）/'device'（端末の音声認識） */
 function liveEngine() {
   const e = Settings.v.liveEngine || 'auto';
@@ -32,7 +32,7 @@ const DEFAULT_VOCAB = ['日本共産党', '民青', 'しんぶん赤旗', '放�
 
 /* ---------- 設定（この端末の中だけ） ---------- */
 const Settings = {
-  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), audio: true, meeting: true, pcAudio: false, liveEngine: 'auto', sendVocab: false, keepMic: true },
+  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), audio: true, meeting: true, pcAudio: false, liveEngine: 'auto', sendVocab: false, keepMic: true, diag: true, fixes: '' },
   load() {
     try {
       const s = JSON.parse(localStorage.getItem('mojiokoshi-settings') || '{}');
@@ -43,7 +43,63 @@ const Settings = {
   },
   save() { try { localStorage.setItem('mojiokoshi-settings', JSON.stringify(this.v)); } catch (e) {} },
   vocabList() { return this.v.vocab.split(/[\n、,]/).map((s) => s.trim()).filter(Boolean); },
+  // 置きかえ辞書のきまり（設定の文字が変わったときだけ読み直す）
+  _fixSrc: null, _fixRules: [],
+  fixRules() {
+    const src = typeof this.v.fixes === 'string' ? this.v.fixes : '';
+    if (src !== this._fixSrc) { this._fixSrc = src; this._fixRules = parseFixes(src); }
+    return this._fixRules;
+  },
 };
+
+/* ---------- 置きかえ辞書（まちがえやすい言葉を自動で直す） ---------- */
+const FIX_MAX = 300;                                  // きまりは300こまで
+const FIX_SEPS = ['→', '->', '=>', '＝', '=', '\t'];   // 区切りに使える記号（行の中でいちばん前にあるものを使う）
+/* 設定の文字（1行に1つ「まちがい→正しい」）を、きまりの一覧にする。
+   空の行・区切りのない行・左がわが空の行は使わない。右がわは空でもよい（その言葉を消す）。
+   返すもの：[{ from, to }]（左がわが長い順。同じ長さなら書いた順） */
+function parseFixes(src) {
+  const rules = [];
+  for (const line of String(src || '').split(/\r?\n/)) {
+    if (rules.length >= FIX_MAX) break;
+    let at = -1, len = 0;
+    for (const sep of FIX_SEPS) {
+      const i = line.indexOf(sep);
+      if (i >= 0 && (at < 0 || i < at || (i === at && sep.length > len))) { at = i; len = sep.length; }
+    }
+    if (at < 0) continue;
+    const from = line.slice(0, at).trim(), to = line.slice(at + len).trim();
+    if (!from) continue;
+    rules.push({ from, to });
+  }
+  return sortFixes(rules);
+}
+function sortFixes(rules) {
+  return rules.map((r, i) => [r, i]).sort((a, b) => b[0].from.length - a[0].from.length || a[1] - b[1]).map((x) => x[0]);
+}
+/* 文字の中の「まちがい」を「正しい」に置きかえる（正規表現は使わず、文字そのままでさがす）。
+   文字を前から1回だけ見ていき、その場所で当てはまる、いちばん長い「まちがい」を置きかえる。
+   置きかえたあとの文字は、もう一度は調べない（A→B と B→C があっても、A は B になるだけ）。
+   同じ「まちがい」が2つ書いてあるときは、先に書いたほうを使う。 */
+function applyFixes(text, rules) {
+  text = String(text == null ? '' : text);
+  if (!text || !rules || !rules.length) return text;
+  const byHead = new Map();   // 最初の1文字ごとに、長い順のきまり
+  for (const r of sortFixes(rules.filter((r) => r && r.from))) {
+    const list = byHead.get(r.from[0]);
+    if (list) list.push(r); else byHead.set(r.from[0], [r]);
+  }
+  let out = '', i = 0, keep = 0;
+  while (i < text.length) {
+    const list = byHead.get(text[i]);
+    const hit = list && list.find((r) => text.startsWith(r.from, i));
+    if (hit) { out += text.slice(keep, i) + (hit.to || ''); i += hit.from.length; keep = i; }
+    else i++;
+  }
+  return keep ? out + text.slice(keep) : text;
+}
+// いまの設定の置きかえ辞書で直す（録音中に書かれていく文字に使う。保存ずみの記録や、手で直した文字にはさわらない）
+function fixText(text) { return applyFixes(text, Settings.fixRules()); }
 
 /* ---------- 保存（IndexedDB） ---------- */
 const DB = {
@@ -62,7 +118,72 @@ const DB = {
   get(id) { return this.req(this.tx('readonly').get(id)); },
   async all() { return (await this.req(this.tx('readonly').getAll())).sort((a, b) => b.created - a.created); },
   del(id) { return this.db ? this.req(this.tx('readwrite').delete(id)) : Promise.resolve(); },
+  // 保存してあるメモの一部だけを書きかえる（読むのと書くのを1回でする。メモがもう消されていたら何もしない）
+  patch(id, fn) {
+    return new Promise((resolve, reject) => {
+      if (!this.db) { resolve(false); return; }
+      const store = this.tx('readwrite');
+      const g = store.get(id);
+      g.onsuccess = () => {
+        const cur = g.result;
+        if (!cur || fn(cur) === false) { resolve(false); return; }
+        const r = store.put(cur);
+        r.onsuccess = () => resolve(true); r.onerror = () => reject(r.error);
+      };
+      g.onerror = () => reject(g.error);
+    });
+  },
 };
+
+/* ---------- 診断ログ ----------
+   文字がぬけるなどの不具合を調べるために、録音中に起きたことを小さなできごととして順に覚えておく
+   （AIとのつながり・AIから届いた文字・送った音の数・行にするときの判断など）。
+   - 設定の「診断ログを記録する」がオンのときだけ（最初はオン）。オフなら何も覚えない
+   - APIキーは入れない。この端末の中だけにあり、「診断ログを書き出す」を押したときだけ外に出る
+   - t：録音を始めてからのミリ秒
+   - 多くなりすぎたら（約2万件）、はじめの2000件といちばん新しい分だけ残す
+   - いちばん新しい録音の分は Diag.last に、止めたときにメモ（note.diag）にも保存する（開き直しても残る） */
+const DIAG_MAX = window.__DIAG_MAX || 20000;
+const DIAG_HEAD = Math.min(window.__DIAG_HEAD || 2000, DIAG_MAX - 1);
+const DIAG_LATE_MS = window.__DIAG_LATE_MS || 5000;   // 止めたあと、AIの最後の文字が届き終わるまで待つ長さ
+const Diag = {
+  last: null,   // いちばん新しい録音のログ
+  begin(note) {
+    const log = { t0: Date.now(), note, head: [], tail: [], cut: 0, n: 0, closed: false };
+    this.last = log;
+    return log;
+  },
+  add(log, ev) {
+    if (!log || log.closed) return;
+    try {
+      const line = Object.assign({ t: Date.now() - log.t0 }, ev);
+      log.n++;
+      if (log.head.length < DIAG_HEAD) { log.head.push(line); return; }
+      log.tail.push(line);
+      const max = DIAG_MAX - DIAG_HEAD;
+      if (log.tail.length > max + 500) { const x = log.tail.length - max; log.tail.splice(0, x); log.cut += x; }   // 古い分をまとめて捨てる
+    } catch (e) {}
+  },
+  // 書き出すファイルの中身：1行目に説明、2行目からは1行に1つのできごと（JSON Lines）
+  text(log) {
+    const max = DIAG_MAX - DIAG_HEAD;
+    const tail = log.tail.length > max ? log.tail.slice(log.tail.length - max) : log.tail;
+    const cut = log.cut + (log.tail.length - tail.length);
+    const rows = log.head.map((e) => JSON.stringify(e));
+    if (cut) rows.push(JSON.stringify({ k: 'cut', n: cut }));   // ここで古い分を省いた
+    tail.forEach((e) => rows.push(JSON.stringify(e)));
+    const head = `# 録音文字起こし 診断ログ｜バージョン ${VERSION}｜録音開始 ${new Date(log.t0).toISOString()}｜できごと ${log.n}件${cut ? `（多いので、とちゅうの${cut}件は省略）` : ''}｜t は録音開始からのミリ秒｜APIキーは入っていません`;
+    let out = head + '\n' + rows.join('\n') + '\n';
+    const key = Settings.v.key;
+    if (key && out.includes(key)) out = out.split(key).join('[キー]');   // 念のため
+    return out;
+  },
+  // メモに保存する形（中身はひとかたまりのファイルにして、履歴を開くときに読みこまれないようにする）
+  pack(log) {
+    return { n: log.n, at: log.t0, blob: new Blob([this.text(log)], { type: 'text/plain' }) };
+  },
+};
+function hasDiag(note) { return !!(note && note.diag && note.diag.blob); }
 
 /* ---------- 状態 ---------- */
 const S = {
@@ -89,6 +210,7 @@ const S = {
   mime: '',
   wakeLock: null,
   notice: null,
+  diag: null,          // いまの録音の診断ログ（設定がオフなら null）
 };
 
 /* ---------- ちょっとした道具 ---------- */
@@ -222,6 +344,8 @@ function render() {
       }
       html += '</div>';
     }
+    // 診断ログ（中身は画面に出さない。書き出すボタンだけ）
+    if (!S.recording && hasDiag(note)) html += `<div class="row" style="justify-content:center;margin-top:14px"><button class="btn2" id="btnDiag" data-act="diag">診断ログを書き出す</button></div>`;
   }
   // 名前を入力している途中に画面が描き直されても、入力が途切れないようにする
   const act = document.activeElement;
@@ -293,6 +417,12 @@ function settingsHTML() {
     <label class="chk"><input type="checkbox" id="sSendVocab" ${v.sendVocab ? 'checked' : ''}><span>よく出る言葉をAIに渡す<small>渡すと、その表記で文字にしやすくなります。ただし、だれも言っていないのに、AIがこの言葉を勝手に書くことがあるので、最初はオフにしています。オンでもオフでも、言葉の一覧がそのまま出てしまったところは、自動で取りのぞきます。</small></span></label>
   </div>
   <div class="form">
+    <h2>置きかえ辞書（まちがえやすい言葉を自動で直す）</h2>
+    <p>「まちがった書き方→正しい書き方」を、1行に1つ書きます。録音中に文字が書かれるときに、自動で直します（GoogleのAIでも、端末の音声認識でも使います）。前に保存した記録は書きかえません。
+    左がわの言葉は、出てきたところをぜんぶ置きかえます。その言葉を正しく使うこともあるときは、前後の言葉もつけて、長めに書いてください（例：「住吉さん→すみよりさん」）。</p>
+    <textarea id="sFixes" placeholder="例：&#10;住吉→すみより&#10;住より→すみより">${esc(v.fixes || '')}</textarea>
+  </div>
+  <div class="form">
     <h2>マイク</h2>
     <label class="chk"><input type="checkbox" id="sKeepMic" ${v.keepMic !== false ? 'checked' : ''}><span>マイクをつないだままにする（許可を聞かれる回数を減らす）<small>このページを開いているあいだ、録音と録音のあいだもマイクをつないだままにします（スマホのマイクのマークがついたままになることがあります）。録音していないときは、何も録音せず、どこにも送りません。タブを閉じると、マイクをはなします。</small></span></label>
   </div>
@@ -310,6 +440,11 @@ function settingsHTML() {
     ${[['auto', '自動（APIキーがあればGoogleのAI、なければ端末の音声認識）'], ['ai', 'GoogleのAI'], ['device', '端末の音声認識（Safari・Chromeのパソコン版など）']].map(([val, label]) =>
       `<label class="chk"><input type="radio" name="sEngine" value="${val}" ${(v.liveEngine || 'auto') === val ? 'checked' : ''}><span>${label}</span></label>`).join('')}
   </div>
+  <div class="form">
+    <h2>診断ログ</h2>
+    <label class="chk"><input type="checkbox" id="sDiag" ${v.diag !== false ? 'checked' : ''}><span>診断ログを記録する<small>文字がぬけるなどの不具合を調べるための記録です。文字起こしされた文字と、そのタイミングが入ります。APIキーは入りません。書き出さないかぎり、この端末の中だけにあります。オフにすると、何も記録しません。</small></span></label>
+    <div class="row"><button class="btn2" id="sDiagExport" data-act="diag-last">診断ログを書き出す</button><span class="meta" style="margin:0">いちばん新しい録音の分</span></div>
+  </div>
   <p class="meta" style="text-align:center">バージョン ${VERSION}</p>
   </div>`;
 }
@@ -323,8 +458,10 @@ function bindSettings() {
   const save = () => {
     Settings.v.key = $('sKey').value.trim();
     Settings.v.vocab = $('sVocab').value;
+    Settings.v.fixes = $('sFixes').value;
     Settings.v.sendVocab = $('sSendVocab').checked;
     Settings.v.keepMic = $('sKeepMic').checked;
+    Settings.v.diag = $('sDiag').checked;
     $('sVocabNote').textContent = vocabNote();
     if (!Settings.v.keepMic) releaseKeptMic();   // オフにしたら、つないだままのマイクをすぐはなす
     if ($('sMeeting')) Settings.v.meeting = $('sMeeting').checked;
@@ -333,8 +470,8 @@ function bindSettings() {
     if (eng) Settings.v.liveEngine = eng.value;
     Settings.save();
   };
-  ['sKey', 'sVocab'].forEach((id) => $(id).addEventListener('input', save));
-  ['sMeeting', 'sPc', 'sSendVocab', 'sKeepMic'].forEach((id) => { if ($(id)) $(id).addEventListener('change', save); });
+  ['sKey', 'sVocab', 'sFixes'].forEach((id) => { $(id).addEventListener('input', save); $(id).addEventListener('change', save); });
+  ['sMeeting', 'sPc', 'sSendVocab', 'sKeepMic', 'sDiag'].forEach((id) => { if ($(id)) $(id).addEventListener('change', save); });
   document.querySelectorAll('input[name=sEngine]').forEach((el) => el.addEventListener('change', save));
   $('sKey').addEventListener('change', () => {
     const k = $('sKey').value.trim();
@@ -387,38 +524,45 @@ function stripEcho(text, partial) {
 }
 // leftover：録音を止めたときに残っていた「途中の文字」のとき true
 // raw：AIから届いたままの文字（一覧を取りのぞく前）。前の行の続き・直しかどうかは、届いたままの文字でもくらべる
+// 返すもの：どうしたか（診断ログ用）{ d: 'new-line' | 'replace' | 'dropped-empty' | 'dropped-empty-removed-line' | 'dropped-leftover' | 'no-note', old: 書きかえる前の行 }
 function commitLiveFinal(text, leftover, raw) {
   text = (text || '').trim();
   raw = raw != null ? String(raw).trim() : text;
   const segT = S.segStart;
   S.segStart = null;
-  if (!S.note) return;
+  if (!S.note) return { d: 'no-note' };
   const lines = S.note.lines;
   const last = S.liveLine && lines[lines.length - 1] === S.liveLine ? S.liveLine : null;
   if (!text) {
     // 取りのぞいたら何も残らなかった（AIが言葉の一覧だけを書いた）→ 行を足さない。
     // 前の行が、その一覧の書きかけだったとき（届いたままの文字では前の行の続き）は、その行も消す
     if (raw && last && S.liveRaw && isRevision(S.liveRaw, raw)) {
+      const old = last.text;
       lines.pop(); S.liveLine = null; S.liveRaw = '';
       DB.put(S.note).catch(() => {});
+      return { d: 'dropped-empty-removed-line', old };
     }
-    return;
+    return { d: 'dropped-empty' };
   }
   // 途中の文字が、行を言い直している途中（行より短い）なら、何もしない（同じ文を足さない・行を短くしない）
   if (leftover && last) {
     const a = squash(last.text), b = squash(text);
-    if (a.startsWith(b) || (b.length < a.length && isRevision(last.text, text))) return;
+    if (a.startsWith(b) || (b.length < a.length && isRevision(last.text, text))) return { d: 'dropped-leftover', old: last.text };
   }
+  let res;
   if (last && (isRevision(last.text, text) || (!leftover && S.liveRaw && isRevision(S.liveRaw, raw)))) {
+    res = { d: 'replace', old: last.text };
     last.text = text;                                     // 時刻は最初のときのまま
   } else {
     const t = segT != null ? segT : Date.now() - S.startAt;
     S.liveLine = { t, text };
     lines.push(S.liveLine);
+    res = { d: 'new-line', lineT: t };
   }
   S.liveRaw = raw;
   if (S.recording) S.note.duration = Date.now() - S.startAt;
   DB.put(S.note).catch(() => {});
+  return res;
 }
 // 途中の文字のうち、まだ行に書かれていない分（AIの行の続きなら、その続きの分だけ）
 function interimShown() {
@@ -453,9 +597,9 @@ function startRecognition() {
     }
     if ((finals.length || interim) && S.segStart == null) S.segStart = Date.now() - S.startAt;
     const hadFinal = finals.length > 0;
-    finals.forEach((f) => commitLine(f));
+    finals.forEach((f) => commitLine(fixText(f)));   // 置きかえ辞書で直してから書く
     if (hadFinal && interim) S.segStart = Date.now() - S.startAt;
-    S.interim = interim;
+    S.interim = fixText(interim);                    // 途中の文字も直しておく（止めたときは、このまま行にする）
     if (hadFinal) render(); else updateInterim();
   };
 
@@ -623,9 +767,11 @@ function onLiveLevel(info) {
 
 /* GoogleのAIでリアルタイム文字起こしを始める（使えなければ false） */
 function startLive() {
+  const log = S.diag;   // この録音の診断ログ（止めたあとにおくれて届いた分も、この録音のログに書く）
   try {
     if (S.liveCtx.resume) S.liveCtx.resume().catch(() => {});
     S.live = Live.start({
+      onDebug: log ? (ev) => Diag.add(log, ev) : undefined,
       ctx: S.liveCtx,
       stream: S.rawStream,   // AIにはマイクそのままの音を送る（live.js の中で雑音カットと自動音量をかける）
       onLevel: onLiveLevel,
@@ -634,24 +780,34 @@ function startLive() {
       vocab: Settings.v.sendVocab ? Settings.vocabList() : [],
       onInterim: (raw) => {
         if (!S.recording) return;
-        const t = stripEcho(raw, true);   // 先に言葉の一覧を取りのぞく
+        const st = stripEcho(raw, true);  // 先に言葉の一覧を取りのぞく
+        const t = fixText(st);            // 置きかえ辞書で直す（止めたときは、このまま行にする）
         if (t.trim() && S.segStart == null) S.segStart = Date.now() - S.startAt;
         S.interim = t;
         updateInterim();
+        // fx：置きかえ辞書で直したあとの文字（変わったときだけ）
+        if (log) { const ev = { k: 'interim', raw, shown: interimShown() }; if (st !== raw) ev.strip = st; if (t !== st) ev.fx = t; Diag.add(log, ev); }
       },
       onFinal: (raw) => {
-        const t = stripEcho(raw, false);  // 先に言葉の一覧を取りのぞいてから、前の行とくらべる
+        const st = stripEcho(raw, false); // 先に言葉の一覧を取りのぞき、
+        const t = fixText(st);            // 置きかえ辞書で直してから、前の行とくらべる（届いたままの文字 raw は直さない）
         if (t.trim() && S.segStart == null && S.recording) S.segStart = Date.now() - S.startAt;
-        commitLiveFinal(t, false, raw);
+        const at = log ? performance.now() : 0;
+        const res = commitLiveFinal(t, false, raw);
         S.interim = '';
         if (S.recording) render();
+        // ms：行にして画面を描き直すのにかかった長さ（長いと、そのあいだ音が止まることがある）
+        // text：一覧を取りのぞいたあとの文字。fx：置きかえ辞書で直したあとの文字（変わったときだけ）
+        if (log) Diag.add(log, Object.assign({ k: 'final', raw, text: st.trim() }, t !== st ? { fx: t.trim() } : null, { lines: S.note ? S.note.lines.length : 0, ms: Math.round(performance.now() - at), rec: S.recording }, res));
       },
       onStatus: (st) => {
+        Diag.add(log, { k: 'status', st });
         if (st === 'reconnecting') setNotice('AIとのつながりが切れたので、つなぎ直しています（録音は続いています）。');
         else if (st === 'ok' && S.notice && !S.notice.err && /つなぎ直/.test(S.notice.text)) setNotice(null);
       },
       onFail: (why) => {
         S.live = null;
+        Diag.add(log, { k: 'live-fail', why: String(why).slice(0, 200), sr: !!SR });
         if (!S.recording) return;
         if (!S.audio) $('meter').hidden = true;   // AIのメーターは止まるので、しまう
         if (SR) {
@@ -665,7 +821,7 @@ function startLive() {
       },
     });
     return true;
-  } catch (e) { S.live = null; return false; }
+  } catch (e) { S.live = null; Diag.add(log, { k: 'live-start-error', msg: String(e && e.message || e).slice(0, 200) }); return false; }
 }
 
 /* ---------- マイクをつないだままにする（許可を聞かれる回数を減らす） ----------
@@ -690,7 +846,7 @@ async function getMic(rawMic) {
       clearTimeout(keptMicTimer); keptMicTimer = null;
       S.keptMic = null;
       tracks.forEach((t) => { t.enabled = true; });
-      return { stream: k.stream, key };
+      return { stream: k.stream, key, reused: true };
     }
     releaseKeptMic();   // 設定がちがう・もう切れている → はなして、つなぎ直す
   }
@@ -765,7 +921,7 @@ async function startRecording() {
   if (wantAudio || useLive) {
     try {
       const mic = await getMic(rawMic);
-      S.rawStream = mic.stream; S.micKey = mic.key;
+      S.rawStream = mic.stream; S.micKey = mic.key; S.micReused = !!mic.reused;
     } catch (e) {
       if (ctx) ctx.close().catch(() => {});
       if (S.display) { S.display.getTracks().forEach((t) => t.stop()); S.display = null; }
@@ -788,6 +944,8 @@ async function startRecording() {
   S.recording = true;
   S.startAt = Date.now();
   S.view = 'record';
+  S.diag = Settings.v.diag !== false ? Diag.begin(S.note) : null;
+  if (S.diag) watchForDiag(S.diag, ctx);
   if (levelCtx && canCapturePC && Settings.v.pcAudio && S.audio) {
     if (pcAudio) toast('パソコンの音とマイクの音を一緒に録音しています');
     else setNotice(S.display
@@ -796,6 +954,15 @@ async function startRecording() {
   }
   if (S.liveCtx && startLive()) S.engine = 'ai';
   else { S.engine = SR ? 'device' : 'none'; startRecognition(); }
+  if (S.diag) {
+    const tr = S.rawStream && S.rawStream.getAudioTracks()[0];
+    let mic = null;
+    try { const g = tr && tr.getSettings ? tr.getSettings() : null; if (g) mic = { sampleRate: g.sampleRate, channelCount: g.channelCount, echoCancellation: g.echoCancellation, noiseSuppression: g.noiseSuppression, autoGainControl: g.autoGainControl }; } catch (e) {}
+    Diag.add(S.diag, { k: 'rec-start', version: VERSION, engine: S.engine, engineSetting: Settings.v.liveEngine || 'auto', hasKey: !!Settings.v.key, hasSR: !!SR,
+      rawMic, micKey: S.micKey || null, micReused: !!S.micReused, mic, sampleRate: ctx ? ctx.sampleRate : null, ctxState: ctx ? ctx.state : null,
+      keepMic: Settings.v.keepMic !== false, sendVocab: !!Settings.v.sendVocab, vocabN: Settings.vocabList().length, fixesN: Settings.fixRules().length,
+      saveAudio: wantAudio, meeting, mime: S.mime || '', isIOS, visibility: document.visibilityState, online: navigator.onLine, userAgent: navigator.userAgent });
+  }
   if (S.engine === 'none') setNotice('このブラウザは録音中の文字起こしに対応していないので、録音だけします。' + (Settings.v.key
     ? ''
     : '設定でGeminiのAPIキーを入れると、GoogleのAIで録音中も文字が出せます。'));
@@ -823,10 +990,18 @@ async function stopRecording() {
 
   if (S.rec) { try { S.rec.stop(); } catch (e) {} }
   const wasLive = !!S.live;
+  const log = S.diag;
   if (S.live) { S.live.stop(); S.live = null; }
-  if (S.interim) { if (wasLive) commitLiveFinal(S.interim, true); else commitLine(S.interim); S.interim = ''; }
+  if (S.interim) {
+    const left = S.interim;
+    if (wasLive) { const res = commitLiveFinal(left, true); Diag.add(log, Object.assign({ k: 'final', leftover: true, raw: left, text: left.trim(), lines: S.note ? S.note.lines.length : 0 }, res)); }
+    else commitLine(left);
+    S.interim = '';
+  }
   const note = S.note;
   note.duration = Date.now() - S.startAt;
+  Diag.add(log, { k: 'rec-stop', engine: S.engine, lines: note.lines.length, duration: note.duration });
+  if (log && log.unwatch) log.unwatch();
 
   if (S.mr && S.mr.state !== 'inactive') {
     const stopped = S.mrStop;
@@ -848,8 +1023,33 @@ async function stopRecording() {
   $('meter').hidden = true;
   if (S.notice && S.notice.text === QUIET_MSG) S.notice = null;
 
-  if (!note.lines.length && !note.parts.length) { await DB.del(note.id).catch(() => {}); S.note = null; render(); return; }
-  await DB.put(note).catch(() => toast('保存に失敗しました'));
+  if (!note.lines.length && !note.parts.length) {
+    // 文字も音もないメモは残さない（診断ログは、設定の「診断ログを書き出す」から書き出せる）
+    if (log) setTimeout(() => { log.closed = true; }, DIAG_LATE_MS);
+    await DB.del(note.id).catch(() => {}); S.note = null; render(); return;
+  }
+  // 診断ログは、止めたときにメモと一緒に保存する（ログのせいで保存できないときは、ログなしで保存する）
+  if (log) { try { note.diag = Diag.pack(log); } catch (e) {} }
+  try { await DB.put(note); }
+  catch (e) {
+    let ok = false;
+    if (note.diag) { delete note.diag; try { await DB.put(note); ok = true; } catch (e2) {} }
+    if (!ok) toast('保存に失敗しました');
+  }
+  if (log) {
+    // 止めたあと数秒は、AIの最後の文字とつながりの終わりが届く。それも入れて、ログを保存し直す
+    const packedN = log.n;
+    setTimeout(async () => {
+      const more = log.n !== packedN;
+      log.closed = true;
+      if (!more || !note.diag) return;
+      try {
+        const d = Diag.pack(log);
+        const ok = await DB.patch(note.id, (cur) => { if (!cur.diag) return false; cur.diag = d; });
+        if (ok) { note.diag = d; if (S.note && S.note.id === note.id) S.note.diag = d; }
+      } catch (e) {}
+    }, DIAG_LATE_MS);
+  }
   render();
   toast('保存しました（履歴から見られます）');
 
@@ -858,6 +1058,19 @@ async function stopRecording() {
     if (note.lines.length) DB.put(note).catch(() => {});
     render();
   }, 900);
+}
+
+/* 診断ログ：録音中の、音のしくみ（AudioContext）の状態・マイクが止められた/戻った・ネットの切れ/つながりを書く */
+function watchForDiag(log, ctx) {
+  const offs = [];
+  const on = (target, type, fn) => { if (!target || !target.addEventListener) return; target.addEventListener(type, fn); offs.push(() => target.removeEventListener(type, fn)); };
+  on(ctx, 'statechange', () => Diag.add(log, { k: 'ctx-state', state: ctx.state }));
+  const tr = S.rawStream && S.rawStream.getAudioTracks()[0];
+  ['mute', 'unmute', 'ended'].forEach((type) => on(tr, type, () => Diag.add(log, { k: 'mic', ev: type })));
+  on(window, 'online', () => Diag.add(log, { k: 'net', online: true }));
+  on(window, 'offline', () => Diag.add(log, { k: 'net', online: false }));
+  on(document, 'visibilitychange', () => Diag.add(log, { k: 'visibility', state: document.visibilityState }));
+  log.unwatch = () => { offs.splice(0).forEach((f) => { try { f(); } catch (e) {} }); };
 }
 
 async function requestWakeLock() {
@@ -902,13 +1115,35 @@ async function shareNote() {
     files.push(new File([p], `${name}.${audioExt(p.type)}`, { type: p.type || 'audio/webm' }));
   });
   if (!files.length) return;
-
+  await shareFiles(files, base);
+}
+/* ファイルを外に出す：共有の画面が使えればそれで、だめならダウンロード */
+async function shareFiles(files, title) {
   if (navigator.canShare && navigator.canShare({ files })) {
-    try { await navigator.share({ files, title: base }); return; }
+    try { await navigator.share({ files, title }); return; }
     catch (e) { if (e.name === 'AbortError') return; }
   }
   files.forEach((f, i) => setTimeout(() => download(f, f.name), i * 400));
   toast('ダウンロードしました');
+}
+
+/* 診断ログを書き出す（「書き出す」と同じやり方。ファイル名は「メモの書き出しと同じ名前-診断ログ.txt」）
+   note：メモの画面から（保存してあるログ）。なければ、いちばん新しい録音のログ（メモリの中 → なければ保存してある中でいちばん新しいもの） */
+async function exportDiag(note) {
+  let blob = null, base = '';
+  if (note && hasDiag(note)) { blob = note.diag.blob; base = fileBase(note); }
+  else if (!note && Diag.last) {
+    const log = Diag.last;
+    blob = new Blob([Diag.text(log)], { type: 'text/plain' });
+    let n = log.note;
+    try { const saved = await DB.get(n.id); if (saved) n = saved; } catch (e) {}   // あとでつけた名前を使う
+    base = fileBase(n);
+  } else if (!note) {
+    try { const n = (await DB.all()).find(hasDiag); if (n) { blob = n.diag.blob; base = fileBase(n); } } catch (e) {}
+  }
+  if (!blob) { toast('診断ログはまだありません'); return; }
+  const name = `${base}-診断ログ.txt`;
+  await shareFiles([new File([blob], name, { type: 'text/plain' })], name);
 }
 
 /* ---------- 文字の手直し ---------- */
@@ -960,6 +1195,8 @@ $('main').addEventListener('click', async (e) => {
   const act = e.target.closest('[data-act]');
   if (act) {
     if (act.dataset.act === 'settings') { S.prevView = S.view; S.view = 'settings'; render(); }
+    else if (act.dataset.act === 'diag') exportDiag(S.note);
+    else if (act.dataset.act === 'diag-last') exportDiag(null);
     return;
   }
   const item = e.target.closest('.item[data-id]');
