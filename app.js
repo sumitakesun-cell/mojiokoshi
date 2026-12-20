@@ -1,0 +1,648 @@
+'use strict';
+/* =========================================================
+   録音文字起こし
+   - その場の文字起こし：ブラウザの音声認識（Web Speech API）
+   - 録音：MediaRecorder（50分ごとに区切って保存）
+   - AIで清書：ai.js（Gemini。設定でAPIキーを入れたときだけ）
+   - 保存：この端末の中（IndexedDB）
+   ========================================================= */
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const $ = (id) => document.getElementById(id);
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const PART_MS = window.__PART_MS || 50 * 60 * 1000;   // AIは1回に1時間までなので、50分ごとに区切る
+
+const DEFAULT_VOCAB = ['日本共産党', '民青', 'しんぶん赤旗', '放課後等デイサービス', '児童指導員', 'やかプロ'];
+
+/* ---------- 設定（この端末の中だけ） ---------- */
+const Settings = {
+  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: true, context: true, audio: true },
+  load() {
+    try {
+      const s = JSON.parse(localStorage.getItem('mojiokoshi-settings') || '{}');
+      Object.assign(this.v, s);
+      const old = localStorage.getItem('mojiokoshi-audio');   // 前の版の設定を引きつぐ
+      if (old != null && s.audio == null) this.v.audio = old === '1';
+    } catch (e) {}
+  },
+  save() { try { localStorage.setItem('mojiokoshi-settings', JSON.stringify(this.v)); } catch (e) {} },
+  vocabList() { return this.v.vocab.split(/[\n、,]/).map((s) => s.trim()).filter(Boolean); },
+};
+
+/* ---------- 保存（IndexedDB） ---------- */
+const DB = {
+  db: null,
+  open() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('mojiokoshi', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('notes', { keyPath: 'id' });
+      req.onsuccess = () => { this.db = req.result; resolve(); };
+      req.onerror = () => reject(req.error);
+    });
+  },
+  tx(mode) { return this.db.transaction('notes', mode).objectStore('notes'); },
+  req(r) { return new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); }); },
+  put(note) { return this.db ? this.req(this.tx('readwrite').put(note)) : Promise.resolve(); },
+  get(id) { return this.req(this.tx('readonly').get(id)); },
+  async all() { return (await this.req(this.tx('readonly').getAll())).sort((a, b) => b.created - a.created); },
+  del(id) { return this.db ? this.req(this.tx('readwrite').delete(id)) : Promise.resolve(); },
+};
+
+/* ---------- 状態 ---------- */
+const S = {
+  view: 'record',      // 'record' | 'history' | 'detail' | 'settings'
+  prevView: 'record',
+  note: null,
+  recording: false,
+  startAt: 0,
+  timerId: null,
+  rec: null,
+  recActive: false,
+  useTrack: !isIOS,
+  restartTimes: [],
+  interim: '',
+  segStart: null,
+  stream: null,
+  mr: null,
+  mrStop: null,
+  partAt: 0,
+  parts: [],
+  mime: '',
+  wakeLock: null,
+  notice: null,
+  jobs: new Set(),     // AI清書を実行中のメモ
+  progress: {},        // メモごとの進み具合の文
+};
+
+/* ---------- ちょっとした道具 ---------- */
+function fmtTime(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  const p = (n) => String(n).padStart(2, '0');
+  return h ? `${h}:${p(m)}:${p(ss)}` : `${p(m)}:${p(ss)}`;
+}
+function fmtDate(t) {
+  const d = new Date(t);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+let toastTimer = null;
+function toast(msg) {
+  const el = $('toast');
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+}
+function setNotice(text, err = false) { S.notice = text ? { text, err } : null; render(); }
+function partsOf(note) {
+  if (!note) return [];
+  if (Array.isArray(note.parts)) return note.parts;
+  return note.audio ? [note.audio] : [];   // 前の版で保存した録音
+}
+function aiText(note) { return note && note.ai && note.ai.status === 'done' && note.ai.text ? note.ai.text : ''; }
+function draftText(note) { return note.lines.map((l) => l.text).join('\n'); }
+function linesText(note) { return note.lines.map((l) => `[${fmtTime(l.t)}] ${l.text}`).join('\n'); }
+function noteText(note) {
+  const head = `${fmtDate(note.created)} の録音（${fmtTime(note.duration || 0)}）`;
+  const ai = aiText(note);
+  if (ai) return `${head}\n\n${ai}\n`;
+  return `${head}\n\n${linesText(note)}\n`;
+}
+function exportText(note) {
+  const head = `${fmtDate(note.created)} の録音（${fmtTime(note.duration || 0)}）`;
+  const ai = aiText(note);
+  let s = head + '\n\n';
+  if (ai) s += '■ AIで清書\n' + ai + '\n\n';
+  if (note.lines.length) s += (ai ? '■ その場の文字起こし\n' : '') + linesText(note) + '\n';
+  return s;
+}
+function fileBase(note) {
+  const d = new Date(note.created);
+  const p = (n) => String(n).padStart(2, '0');
+  return `文字起こし_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
+}
+function audioExt(mime) {
+  if (!mime) return 'webm';
+  if (mime.includes('mp4') || mime.includes('aac') || mime.includes('m4a')) return 'm4a';
+  if (mime.includes('ogg')) return 'ogg';
+  return 'webm';
+}
+
+/* ---------- 画面 ---------- */
+function render() {
+  const main = $('main');
+  const v = S.view;
+  $('btnBack').hidden = v === 'record';
+  $('btnSettings').hidden = v !== 'record';
+  $('btnHistory').style.visibility = v === 'record' ? 'visible' : 'hidden';
+  $('title').textContent = { history: '履歴', detail: '録音メモ', settings: '設定' }[v] || '録音文字起こし';
+  $('footer').hidden = v === 'history' || v === 'settings';
+
+  let html = '';
+  if (S.notice) html += `<div class="notice ${S.notice.err ? 'err' : ''}">${esc(S.notice.text)}</div>`;
+
+  if (v === 'settings') { main.innerHTML = html + settingsHTML(); bindSettings(); return; }
+
+  if (v === 'history') {
+    main.innerHTML = html + '<div class="list" id="list"><div class="item"><div class="d">読み込み中…</div></div></div>';
+    DB.all().then((notes) => {
+      const list = $('list'); if (!list) return;
+      if (!notes.length) { list.innerHTML = '<div class="item"><div class="d">まだ録音はありません</div></div>'; return; }
+      list.innerHTML = notes.map((n) => {
+        const text = aiText(n) || n.lines.map((l) => l.text).join(' ') || '（文字なし）';
+        return `
+        <button class="item" data-id="${esc(n.id)}">
+          <div class="d">${fmtDate(n.created)}・${fmtTime(n.duration || 0)}${partsOf(n).length ? '・🎙' : ''}${aiText(n) ? '・✨清書ずみ' : ''}</div>
+          <div class="p">${esc(text)}</div>
+        </button>`;
+      }).join('');
+    }).catch(() => {});
+    return;
+  }
+
+  const note = S.note;
+  const parts = partsOf(note);
+  const hasLines = note && note.lines.length;
+  if (!note || (!hasLines && !S.interim && !S.recording && !parts.length)) {
+    if (v === 'record') {
+      html += `<div class="empty"><span class="big">🎙</span>下の赤いボタンを押すと<br>録音と文字起こしが始まります。<br>もう一度押すと止まります。`;
+      if (!Settings.v.key) html += `<div class="hint">「設定」でAIのキーを入れると、止めたあとに<br>AIが文脈を見て、もっと正確に清書します。</div>`;
+      html += `</div>`;
+    }
+  } else {
+    html += `<div class="meta">${fmtDate(note.created)}${note.duration ? '・' + fmtTime(note.duration) : ''}</div>`;
+    if (parts.length && !S.recording) {
+      parts.forEach((p, i) => {
+        html += `<div class="player">${parts.length > 1 ? `<div class="pl">パート${i + 1}</div>` : ''}<audio controls preload="metadata" data-part="${i}"></audio></div>`;
+      });
+    }
+    if (!S.recording) html += aiHTML(note);
+    const showLinesHead = !S.recording && hasLines && (note.ai || Settings.v.key);
+    if (showLinesHead) html += `<div class="sec">その場の文字起こし（スマホが聞きとったまま）</div>`;
+    else if (!S.recording && hasLines) html += `<div class="sec">文字をタップすると直せます</div>`;
+    if (hasLines || S.recording) {
+      html += `<div class="lines ${aiText(note) ? 'dim' : ''}" id="lines">`;
+      note.lines.forEach((l, i) => {
+        html += `<div class="line"><span class="t">${fmtTime(l.t)}</span><span class="x" data-i="${i}" ${S.recording ? '' : 'contenteditable="true"'}>${esc(l.text)}</span></div>`;
+      });
+      if (S.recording) {
+        const t = S.segStart != null ? S.segStart : Date.now() - S.startAt;
+        html += `<div class="line interim"><span class="t">${fmtTime(t)}</span><span class="x" id="interim">${esc(S.interim || '…')}</span></div>`;
+      }
+      html += '</div>';
+    }
+  }
+  main.innerHTML = html;
+
+  main.querySelectorAll('audio[data-part]').forEach((a) => {
+    const blob = parts[Number(a.dataset.part)];
+    if (blob) a.src = URL.createObjectURL(blob);
+  });
+  if (S.recording) main.scrollTop = main.scrollHeight;
+  updateButtons();
+}
+
+function aiHTML(note) {
+  const ai = note.ai;
+  const running = ai && ai.status === 'running' && S.jobs.has(note.id);
+  let h = `<div class="sec">✨ AIで清書<span class="grow"></span>`;
+  if (ai && (ai.status === 'done' || ai.status === 'error') && Settings.v.key) h += `<button class="pill sub" data-act="ai">やり直す</button>`;
+  h += `</div><div class="ai">`;
+  if (running) {
+    h += `<div class="status"><span class="spin"></span>${esc(S.progress[note.id] || 'AIが清書しています…')}</div>`;
+    h += `<div class="meta" style="margin:6px 0 0">終わるまで、この画面を開いたままにしてください。</div>`;
+  } else if (ai && ai.status === 'done') {
+    h += `<div class="body" id="aiBody" contenteditable="true">${esc(ai.text)}</div>`;
+    let m = `文字をタップすると直せます。`;
+    if (ai.warn) m += ' ' + ai.warn;
+    h += `<div class="meta" style="margin:8px 0 0">${esc(m)}</div>`;
+  } else if (ai && ai.status === 'error') {
+    h += `<div class="status err">${esc(ai.error || 'うまくいきませんでした')}</div>`;
+    if (!Settings.v.key || /APIキー/.test(ai.error || '')) h += `<div class="row"><button class="pill" data-act="settings">設定を開く</button></div>`;
+  } else if (!Settings.v.key) {
+    h += `<div class="meta" style="margin:0 0 8px">AIが文脈を見て、漢字のまちがいや聞きまちがいを直します。使うには、設定でGeminiのAPIキーを入れてください。</div>`;
+    h += `<button class="pill" data-act="settings">設定を開く</button>`;
+  } else {
+    h += `<div class="meta" style="margin:0 0 8px">${partsOf(note).length ? '録音した音声を文字起こし専用のAIで聞き直し、' : ''}文脈から漢字や言葉のまちがいを直します。</div>`;
+    h += `<button class="pill" data-act="ai">✨ AIで清書する</button>`;
+  }
+  return h + `</div>`;
+}
+
+function updateButtons() {
+  const note = S.note;
+  const has = !!(note && (note.lines.length || partsOf(note).length || aiText(note)));
+  const v = S.view;
+  $('btnRec').hidden = v !== 'record';
+  $('btnRec').classList.toggle('on', S.recording);
+  $('btnRec').setAttribute('aria-label', S.recording ? '録音停止' : '録音開始');
+  $('btnCopy').disabled = S.recording || !(note && (note.lines.length || aiText(note)));
+  $('btnShare').disabled = S.recording || !has;
+  $('btnNew').hidden = v !== 'record';
+  $('btnNew').disabled = S.recording || !has;
+  $('btnDelete').hidden = v !== 'detail';
+  $('optWrap').hidden = v !== 'record';
+  $('optAudio').disabled = S.recording;
+  $('optAudio').checked = Settings.v.audio;
+  $('timer').classList.toggle('on', S.recording);
+  if (!S.recording) $('timer').textContent = '';
+}
+
+function updateInterim() {
+  const el = $('interim');
+  if (!el) { render(); return; }
+  el.textContent = S.interim || '…';
+  const t = S.segStart != null ? S.segStart : Date.now() - S.startAt;
+  el.previousElementSibling.textContent = fmtTime(t);
+  const main = $('main'); main.scrollTop = main.scrollHeight;
+}
+
+/* ---------- 設定画面 ---------- */
+function settingsHTML() {
+  const v = Settings.v;
+  return `
+  <div class="form">
+    <h2>AIで清書（Gemini APIキー）</h2>
+    <p>録音を止めたあと、音声を文字起こし専用のAI（Gemini 3.5 Transcribe）で聞き直し、さらに文脈から漢字や聞きまちがいを直します。
+    キーは <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a> で作れます（行事予定表ツールなどで使っているキーと同じものでかまいません）。
+    キーはこの端末の中だけに保存されます。料金の目安は1時間の録音でおよそ50〜70円です（Googleの無料枠の範囲なら0円）。</p>
+    <input type="password" id="sKey" placeholder="AIza…" autocomplete="off" value="${esc(v.key)}">
+    <div class="row"><button class="btn2" id="sKeyShow">表示</button><span class="meta" id="sKeyMsg" style="margin:0"></span></div>
+  </div>
+  <div class="form">
+    <h2>よく出る言葉</h2>
+    <p>人の名前・団体名・専門の言葉などを1行に1つ書くと、その表記で文字にしやすくなります（AIで清書するときに使います）。</p>
+    <textarea id="sVocab" placeholder="例：〇〇小学校">${esc(v.vocab)}</textarea>
+  </div>
+  <div class="form">
+    <label class="chk"><input type="checkbox" id="sAuto" ${v.auto ? 'checked' : ''}><span>録音を止めたら、自動でAIの清書を始める</span></label>
+    <label class="chk"><input type="checkbox" id="sContext" ${v.context ? 'checked' : ''}><span>文脈チェックもする<small>文字にしたあと、もう一度AIが全体を読んで、同じ読みの別の漢字などを直します。</small></span></label>
+  </div>`;
+}
+function bindSettings() {
+  const save = () => {
+    Settings.v.key = $('sKey').value.trim();
+    Settings.v.vocab = $('sVocab').value;
+    Settings.v.auto = $('sAuto').checked;
+    Settings.v.context = $('sContext').checked;
+    Settings.save();
+  };
+  ['sKey', 'sVocab'].forEach((id) => $(id).addEventListener('input', save));
+  ['sAuto', 'sContext'].forEach((id) => $(id).addEventListener('change', save));
+  $('sKey').addEventListener('change', () => {
+    const k = $('sKey').value.trim();
+    $('sKeyMsg').textContent = !k ? '' : /^AIza[0-9A-Za-z_\-]{20,}$/.test(k) ? '保存しました' : '保存しました（形がふつうのキーと少しちがうようです）';
+  });
+  $('sKeyShow').onclick = () => {
+    const el = $('sKey');
+    el.type = el.type === 'password' ? 'text' : 'password';
+    $('sKeyShow').textContent = el.type === 'password' ? '表示' : 'かくす';
+  };
+}
+
+/* ---------- AIで清書 ---------- */
+async function runAI(note) {
+  if (!note || S.jobs.has(note.id)) return;
+  if (!Settings.v.key) { S.prevView = S.view; S.view = 'settings'; render(); toast('APIキーを入れてください'); return; }
+  S.jobs.add(note.id);
+  requestWakeLock();   // 清書の途中で画面が消えて止まらないように
+  note.ai = { status: 'running', at: Date.now() };
+  S.progress[note.id] = 'AIの準備をしています…';
+  await DB.put(note).catch(() => {});
+  render();
+  const progress = (msg) => {
+    S.progress[note.id] = msg;
+    if (S.note && S.note.id === note.id) render();
+  };
+  try {
+    const r = await AI.clean({
+      parts: partsOf(note),
+      draft: draftText(note),
+      vocab: Settings.vocabList(),
+      key: Settings.v.key,
+      useContext: Settings.v.context,
+      progress,
+    });
+    note.ai = { status: 'done', text: r.text, warn: r.warn, models: r.models, at: Date.now() };
+    toast('AIの清書ができました');
+  } catch (e) {
+    note.ai = { status: 'error', error: AI.friendly(e), at: Date.now() };
+  } finally {
+    S.jobs.delete(note.id);
+    delete S.progress[note.id];
+    if (!S.recording && !S.jobs.size) releaseWakeLock();
+  }
+  await DB.put(note).catch(() => {});
+  if (S.note && S.note.id === note.id) { S.note.ai = note.ai; render(); }
+}
+
+/* ---------- その場の文字起こし（音声認識） ---------- */
+function commitLine(text) {
+  text = (text || '').trim();
+  const t = S.segStart != null ? S.segStart : Date.now() - S.startAt;
+  S.segStart = null;
+  if (!text || !S.note) return;
+  S.note.lines.push({ t, text });
+  if (S.recording) S.note.duration = Date.now() - S.startAt;
+  DB.put(S.note).catch(() => {});
+}
+
+function startRecognition() {
+  if (!SR || !S.recording) return;
+  const rec = new SR();
+  rec.lang = 'ja-JP';
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.maxAlternatives = 1;
+
+  rec.onresult = (e) => {
+    let interim = '';
+    const finals = [];
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) finals.push(r[0].transcript);
+      else interim += r[0].transcript;
+    }
+    if ((finals.length || interim) && S.segStart == null) S.segStart = Date.now() - S.startAt;
+    const hadFinal = finals.length > 0;
+    finals.forEach((f) => commitLine(f));
+    if (hadFinal && interim) S.segStart = Date.now() - S.startAt;
+    S.interim = interim;
+    if (hadFinal) render(); else updateInterim();
+  };
+
+  rec.onerror = (e) => {
+    const err = e.error;
+    if (err === 'no-speech' || err === 'aborted') return;
+    if (err === 'not-allowed' || err === 'service-not-allowed') {
+      if (S.useTrack && S.stream) { S.useTrack = false; return; }
+      S.recActive = false;
+      setNotice(isIOS
+        ? 'その場の文字起こしが使えません。iPhoneの「設定 → Siri」で「Siriに話しかける」か、「設定 → 一般 → キーボード」で「音声入力」をオンにしてください（録音とAIの清書は使えます）。'
+        : '文字起こしのためのマイクが許可されませんでした。アドレスバーのマイクのマークから「許可」にしてください。', true);
+      return;
+    }
+    if (err === 'audio-capture') {
+      if (S.useTrack && S.stream) { S.useTrack = false; return; }
+      setNotice('録音とその場の文字起こしが同時にマイクを使えないようです（録音は続いています。止めたあとAIで清書できます）。', true);
+      return;
+    }
+    if (err === 'network') { setNotice('ネットにつながらず、その場の文字起こしが止まっています。つながると自動で再開します（録音は続いています）。'); return; }
+    if (err === 'language-not-supported') { setNotice('このブラウザは日本語のその場の文字起こしに対応していません。', true); }
+  };
+
+  rec.onend = () => {
+    if (S.interim) { commitLine(S.interim); S.interim = ''; render(); }
+    if (S.rec !== rec) return;
+    if (!S.recording) { S.recActive = false; return; }
+    if (S.notice && S.notice.err) { S.recActive = false; return; }
+    const now = Date.now();
+    S.restartTimes = S.restartTimes.filter((t) => now - t < 10000);
+    S.restartTimes.push(now);
+    const wait = S.restartTimes.length > 5 ? 1500 : 100;
+    setTimeout(() => { if (S.recording && S.rec === rec) startRecognition(); }, wait);
+  };
+
+  rec.onstart = () => {
+    S.recActive = true;
+    if (S.notice && !S.notice.err) setNotice(null);
+  };
+
+  S.rec = rec;
+  const track = S.useTrack && S.stream ? S.stream.getAudioTracks()[0] : null;
+  try {
+    if (track) rec.start(track); else rec.start();
+  } catch (err) {
+    if (track) { S.useTrack = false; try { rec.start(); } catch (e2) { /* onend で再開 */ } }
+  }
+}
+
+/* ---------- 録音 ---------- */
+function pickMime() {
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+  const list = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+  return list.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+}
+
+/* 録音の1区切り（パート）を始める。前のパートは止まったときに S.parts に入る */
+function startPart() {
+  const opts = { audioBitsPerSecond: 64000 };
+  if (S.mime) opts.mimeType = S.mime;
+  let mr;
+  try { mr = new MediaRecorder(S.stream, opts); }
+  catch (e) { mr = new MediaRecorder(S.stream); }
+  const chunks = [];
+  let done;
+  const stopped = new Promise((r) => { done = r; });
+  mr.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  mr.onstop = () => {
+    if (chunks.length) S.parts.push(new Blob(chunks, { type: mr.mimeType || S.mime || 'audio/webm' }));
+    done();
+  };
+  mr.start(1000);
+  S.mr = mr;
+  S.mrStop = stopped;
+  S.partAt = Date.now();
+  return stopped;
+}
+
+async function startRecording() {
+  if (!SR && !window.MediaRecorder) { setNotice('このブラウザは録音にも文字起こしにも対応していません。SafariかChromeで開いてください。', true); return; }
+  const wantAudio = Settings.v.audio && !!window.MediaRecorder;
+
+  setNotice(null);
+  S.note = { id: String(Date.now()), created: Date.now(), duration: 0, lines: [], parts: [] };
+  S.interim = ''; S.segStart = null; S.restartTimes = []; S.parts = []; S.useTrack = !isIOS;
+
+  if (wantAudio) {
+    try {
+      S.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    } catch (e) {
+      setNotice('マイクが使えませんでした。ブラウザの設定でマイクを「許可」にしてください。', true);
+      return;
+    }
+    S.mime = pickMime();
+    try { startPart(); }
+    catch (e) { S.mr = null; setNotice('この端末では音声の保存ができませんでした。その場の文字起こしだけ続けます。'); }
+  }
+
+  S.recording = true;
+  S.startAt = Date.now();
+  S.view = 'record';
+  if (!SR) setNotice(Settings.v.key
+    ? 'このブラウザはその場の文字起こしに対応していないので、録音だけします。止めたあとAIが文字にします。'
+    : 'このブラウザはその場の文字起こしに対応していないので、録音だけします。');
+  startRecognition();
+  requestWakeLock();
+  S.timerId = setInterval(() => {
+    $('timer').textContent = fmtTime(Date.now() - S.startAt);
+    // 長い録音は50分ごとに区切る（AIに送れる長さに合わせる）
+    if (S.mr && S.mr.state === 'recording' && Date.now() - S.partAt > PART_MS) {
+      const old = S.mr;
+      startPart();
+      try { old.stop(); } catch (e) {}
+    }
+  }, 500);
+  $('timer').textContent = '00:00';
+  render();
+}
+
+async function stopRecording() {
+  if (!S.recording) return;
+  S.recording = false;
+  clearInterval(S.timerId);
+  releaseWakeLock();
+
+  if (S.rec) { try { S.rec.stop(); } catch (e) {} }
+  if (S.interim) { commitLine(S.interim); S.interim = ''; }
+  const note = S.note;
+  note.duration = Date.now() - S.startAt;
+
+  if (S.mr && S.mr.state !== 'inactive') {
+    const stopped = S.mrStop;
+    try { S.mr.stop(); } catch (e) {}
+    await Promise.race([stopped, new Promise((r) => setTimeout(r, 3000))]);
+  }
+  // 区切りの途中で止めたパートも、すべて入るまで少し待つ
+  await new Promise((r) => setTimeout(r, 50));
+  if (S.stream) S.stream.getTracks().forEach((t) => t.stop());
+  note.parts = S.parts.slice();
+  S.stream = null; S.mr = null; S.mrStop = null; S.parts = [];
+
+  if (!note.lines.length && !note.parts.length) { await DB.del(note.id).catch(() => {}); S.note = null; render(); return; }
+  await DB.put(note).catch(() => toast('保存に失敗しました'));
+  render();
+  toast('保存しました（履歴から見られます）');
+
+  // 音声認識の最後の結果がおくれて届くことがあるので、少し待ってから保存し、AIの清書を始める
+  setTimeout(() => {
+    if (note.lines.length) DB.put(note).catch(() => {});
+    if (Settings.v.auto && Settings.v.key) runAI(note);
+    else render();
+  }, 900);
+}
+
+async function requestWakeLock() {
+  try { if ('wakeLock' in navigator) S.wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+function releaseWakeLock() { try { S.wakeLock && S.wakeLock.release().catch(() => {}); } catch (e) {} S.wakeLock = null; }
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && (S.recording || S.jobs.size)) {
+    requestWakeLock();
+    if (S.recording && !S.recActive && SR && !(S.notice && S.notice.err)) startRecognition();
+  }
+});
+
+/* ---------- コピー・書き出し ---------- */
+async function copyText() {
+  const note = S.note; if (!note) return;
+  const text = noteText(note);
+  try { await navigator.clipboard.writeText(text); toast(aiText(note) ? 'AIの清書をコピーしました' : 'コピーしました'); }
+  catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast('コピーしました'); } catch (e2) { toast('コピーできませんでした'); }
+    ta.remove();
+  }
+}
+
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+async function shareNote() {
+  const note = S.note; if (!note) return;
+  const base = fileBase(note);
+  const files = [];
+  if (note.lines.length || aiText(note)) files.push(new File([exportText(note)], `${base}.txt`, { type: 'text/plain' }));
+  const parts = partsOf(note);
+  parts.forEach((p, i) => {
+    const name = parts.length > 1 ? `${base}_パート${i + 1}` : base;
+    files.push(new File([p], `${name}.${audioExt(p.type)}`, { type: p.type || 'audio/webm' }));
+  });
+  if (!files.length) return;
+
+  if (navigator.canShare && navigator.canShare({ files })) {
+    try { await navigator.share({ files, title: base }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  files.forEach((f, i) => setTimeout(() => download(f, f.name), i * 400));
+  toast('ダウンロードしました');
+}
+
+/* ---------- 文字の手直し ---------- */
+$('main').addEventListener('blur', (e) => {
+  const x = e.target;
+  if (!S.note || !x.classList) return;
+  if (x.id === 'aiBody' && S.note.ai && S.note.ai.status === 'done') {
+    const text = x.innerText.replace(/\n{3,}/g, '\n\n').trim();
+    if (text === S.note.ai.text) return;
+    S.note.ai.text = text;
+    DB.put(S.note).then(() => toast('直しました')).catch(() => toast('保存に失敗しました'));
+    return;
+  }
+  if (!x.classList.contains('x') || x.dataset.i == null) return;
+  const i = Number(x.dataset.i);
+  const text = x.textContent.trim();
+  if (!S.note.lines[i] || S.note.lines[i].text === text) return;
+  if (text) S.note.lines[i].text = text; else S.note.lines.splice(i, 1);
+  DB.put(S.note).then(() => { toast('直しました'); if (!text) render(); }).catch(() => toast('保存に失敗しました'));
+}, true);
+
+/* ---------- ボタン ---------- */
+$('btnRec').onclick = () => (S.recording ? stopRecording() : startRecording());
+$('btnCopy').onclick = copyText;
+$('btnShare').onclick = shareNote;
+$('btnNew').onclick = () => { S.note = null; setNotice(null); };
+$('btnHistory').onclick = () => { S.view = 'history'; S.notice = null; render(); };
+$('btnSettings').onclick = () => { S.prevView = S.view; S.view = 'settings'; S.notice = null; render(); };
+$('btnBack').onclick = () => {
+  if (S.view === 'settings') { S.view = S.prevView || 'record'; }
+  else if (S.view === 'detail') { S.view = 'history'; S.note = null; }
+  else { S.view = 'record'; S.note = null; }
+  S.notice = null; render();
+};
+$('btnDelete').onclick = async () => {
+  if (!S.note || !confirm('この録音を消しますか？（元に戻せません）')) return;
+  await DB.del(S.note.id);
+  S.note = null; S.view = 'history'; render(); toast('消しました');
+};
+$('optAudio').onchange = () => { Settings.v.audio = $('optAudio').checked; Settings.save(); };
+$('main').addEventListener('click', async (e) => {
+  const act = e.target.closest('[data-act]');
+  if (act) {
+    if (act.dataset.act === 'ai') runAI(S.note);
+    if (act.dataset.act === 'settings') { S.prevView = S.view; S.view = 'settings'; render(); }
+    return;
+  }
+  const item = e.target.closest('.item[data-id]');
+  if (!item) return;
+  const note = await DB.get(item.dataset.id);
+  if (!note) return;
+  S.note = note; S.view = 'detail'; render();
+});
+window.addEventListener('beforeunload', (e) => { if (S.recording || S.jobs.size) { e.preventDefault(); e.returnValue = ''; } });
+
+/* ---------- はじめ ---------- */
+(async () => {
+  Settings.load();
+  try {
+    await DB.open();
+    // 前回、清書の途中で閉じたものは「途中で止まった」にする
+    const notes = await DB.all();
+    for (const n of notes) {
+      if (n.ai && n.ai.status === 'running') {
+        n.ai = { status: 'error', error: '清書の途中で画面が閉じられたため、止まりました。「やり直す」を押してください。', at: Date.now() };
+        await DB.put(n);
+      }
+    }
+  } catch (e) { S.notice = { text: 'この端末に保存できない設定になっています（プライベートブラウズなど）。', err: true }; }
+  if (!SR && !S.notice) S.notice = { text: 'このブラウザはその場の文字起こしに対応していません（録音とAIの清書は使えます）。iPhone・MacはSafari、パソコンはChromeがおすすめです。', err: false };
+  render();
+})();
