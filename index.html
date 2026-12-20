@@ -94,6 +94,7 @@
     .meterBar { height: 100%; width: 0; background: linear-gradient(90deg, #34c759, #34c759 70%, #ff9f0a 85%, #e5383b); transition: width .08s linear; }
     .opt { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; color: var(--sub); margin-top: 6px; }
     .opt input { width: 18px; height: 18px; }
+    .optnote { text-align: center; font-size: 11px; color: #8a4b00; margin-top: 4px; line-height: 1.5; }
 
     /* 履歴 */
     .list { background: var(--card); border-radius: 12px; overflow: hidden; }
@@ -150,11 +151,12 @@
       </div>
     </div>
     <label class="opt" id="optWrap"><input type="checkbox" id="optAudio" checked> 音声も保存する</label>
+    <div class="optnote" id="optNote" hidden>iPhoneでは、音声を保存すると録音中の文字が出ないことがあります（止めたあとAIが清書します）</div>
   </footer>
 
   <div class="toast" id="toast"></div>
 
-  <script src="ai.js"></script>
-  <script src="app.js"></script>
+  <script src="ai.js?v=2026-12-20d"></script>
+  <script src="app.js?v=2026-12-20d"></script>
 </body>
 </html>

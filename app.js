@@ -14,13 +14,22 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
 // パソコンのChrome・Edgeなら、画面共有を使ってパソコンで流れている音（オンライン会議など）を直接録れる
 const canCapturePC = !isIOS && !/Android/i.test(navigator.userAgent) &&
   !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+const VERSION = '2026-12-20d';
+/* iPhone・iPadでは、録音（マイクの直接利用）とその場の文字起こしを同時に使うと、
+   文字起こしが止まって何も出なくなることがある（AppleのSafariの不具合として報告されている）。
+   そのため iPhone では「文字を優先（音声は保存しない）」を基本にする。 */
+function audioWanted() {
+  if (!window.MediaRecorder) return false;
+  if (isIOS) return Settings.v.iosAudio || !SR;
+  return Settings.v.audio;
+}
 const PART_MS = window.__PART_MS || 50 * 60 * 1000;   // AIは1回に1時間までなので、50分ごとに区切る
 
 const DEFAULT_VOCAB = ['日本共産党', '民青', 'しんぶん赤旗', '放課後等デイサービス', '児童指導員', 'やかプロ'];
 
 /* ---------- 設定（この端末の中だけ） ---------- */
 const Settings = {
-  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: true, context: true, audio: true, meeting: true, pcAudio: false },
+  v: { key: '', vocab: DEFAULT_VOCAB.join('\n'), auto: true, context: true, audio: true, iosAudio: false, meeting: true, pcAudio: false },
   load() {
     try {
       const s = JSON.parse(localStorage.getItem('mojiokoshi-settings') || '{}');
@@ -124,6 +133,7 @@ function exportText(note) {
   let s = head + '\n\n';
   if (ai) s += '■ AIで清書\n' + ai + '\n\n';
   if (note.lines.length) s += (ai ? '■ その場の文字起こし\n' : '') + linesText(note) + '\n';
+  if (!ai && !note.lines.length) s += '（文字はありません。音声ファイルを見てください）\n';
   return s;
 }
 /* ファイル名：「日時-名前」（名前がないときは「日時-文字起こし」） */
@@ -273,7 +283,8 @@ function updateButtons() {
   $('btnDelete').hidden = v !== 'detail';
   $('optWrap').hidden = v !== 'record';
   $('optAudio').disabled = S.recording;
-  $('optAudio').checked = Settings.v.audio;
+  $('optAudio').checked = isIOS ? Settings.v.iosAudio : Settings.v.audio;
+  $('optNote').hidden = v !== 'record' || !(isIOS && Settings.v.iosAudio && SR);
   $('timer').classList.toggle('on', S.recording);
   if (!S.recording) $('timer').textContent = '';
 }
@@ -308,9 +319,15 @@ function settingsHTML() {
     <label class="chk"><input type="checkbox" id="sAuto" ${v.auto ? 'checked' : ''}><span>録音を止めたら、自動でAIの清書を始める</span></label>
     <label class="chk"><input type="checkbox" id="sContext" ${v.context ? 'checked' : ''}><span>文脈チェックもする<small>文字にしたあと、もう一度AIが全体を読んで、同じ読みの別の漢字などを直します。</small></span></label>
   </div>
-  <div class="form">
-    <label class="chk"><input type="checkbox" id="sMeeting" ${v.meeting ? 'checked' : ''}><span>会議向けの録音（小さい声・スピーカーの声も拾う）<small>${isIOS ? 'iPhone・iPadでは、その場の文字起こしを優先するため使いません（ふつうの録音になります）。' : ''}声の大きい人と小さい人の音量をそろえて録音します。遠くの小さい声やスピーカーから出る声（電話のスピーカー・オンライン会議など）が「雑音」や「エコー」として消されないよう、ブラウザの雑音消しとエコー消しを切ります。ひとりで話すだけなら、外しても大丈夫です。</small></span></label>
+  ${isIOS ? `<div class="form">
+    <h2>iPhoneでの録音について</h2>
+    <p>iPhone・iPadでは、音声の保存とその場の文字起こしを同時に使うと、文字が出なくなることがあります（AppleのSafari側の不具合として報告されています）。そのため、最初は「文字を優先（音声は保存しない）」にしています。<br>
+    音声も残したいときは、録音ボタンの下の「音声も保存する」にチェックを入れてください。その場の文字は出ないことがありますが、止めたあとAIが音声から清書します（APIキーが必要）。</p>
+  </div>` : `<div class="form">
+    <label class="chk"><input type="checkbox" id="sMeeting" ${v.meeting ? 'checked' : ''}><span>会議向けの録音（小さい声・スピーカーの声も拾う）<small>声の大きい人と小さい人の音量をそろえて録音します。遠くの小さい声やスピーカーから出る声（電話のスピーカー・オンライン会議など）が「雑音」や「エコー」として消されないよう、ブラウザの雑音消しとエコー消しを切ります。ひとりで話すだけなら、外しても大丈夫です。</small></span></label>
     ${canCapturePC ? `<label class="chk"><input type="checkbox" id="sPc" ${v.pcAudio ? 'checked' : ''}><span>パソコンで流れている音も一緒に録る<small>オンライン会議などの相手の声を、スピーカーを通さずにそのまま録音します（Chrome・Edge）。録音を始めるときに画面共有の画面が出るので、会議の画面かタブを選び、「音声を共有する」にチェックを入れてください。「会議向けの録音」がオンのときだけ使えます。</small></span></label>` : ''}
+  </div>`}
+  <p class="meta" style="text-align:center">バージョン ${VERSION}</p>
   </div>`;
 }
 function bindSettings() {
@@ -319,7 +336,7 @@ function bindSettings() {
     Settings.v.vocab = $('sVocab').value;
     Settings.v.auto = $('sAuto').checked;
     Settings.v.context = $('sContext').checked;
-    Settings.v.meeting = $('sMeeting').checked;
+    if ($('sMeeting')) Settings.v.meeting = $('sMeeting').checked;
     if ($('sPc')) Settings.v.pcAudio = $('sPc').checked;
     Settings.save();
   };
@@ -576,7 +593,7 @@ function checkLeveler() {
 
 async function startRecording() {
   if (!SR && !window.MediaRecorder) { setNotice('このブラウザは録音にも文字起こしにも対応していません。SafariかChromeで開いてください。', true); return; }
-  const wantAudio = Settings.v.audio && !!window.MediaRecorder;
+  const wantAudio = audioWanted();
   // iPhone・iPadでは、マイクの設定を変えたり音を加工したりすると、その場の文字起こしが止まることがあるので、
   // 最初の版と同じふつうの録音にする（スピーカーの声は、ほかの機械から出る音なら消されない）
   const meeting = Settings.v.meeting && !isIOS;
@@ -734,7 +751,7 @@ async function shareNote() {
   const note = S.note; if (!note) return;
   const base = fileBase(note);
   const files = [];
-  if (note.lines.length || aiText(note)) files.push(new File([exportText(note)], `${base}.txt`, { type: 'text/plain' }));
+  files.push(new File([exportText(note)], `${base}.txt`, { type: 'text/plain' }));   // 文字のファイルはいつも付ける
   const parts = partsOf(note);
   parts.forEach((p, i) => {
     const name = parts.length > 1 ? `${base}_パート${i + 1}` : base;
@@ -799,7 +816,10 @@ $('btnDelete').onclick = async () => {
   await DB.del(S.note.id);
   S.note = null; S.view = 'history'; render(); toast('消しました');
 };
-$('optAudio').onchange = () => { Settings.v.audio = $('optAudio').checked; Settings.save(); };
+$('optAudio').onchange = () => {
+  if (isIOS) Settings.v.iosAudio = $('optAudio').checked; else Settings.v.audio = $('optAudio').checked;
+  Settings.save(); updateButtons();
+};
 $('main').addEventListener('click', async (e) => {
   const act = e.target.closest('[data-act]');
   if (act) {
