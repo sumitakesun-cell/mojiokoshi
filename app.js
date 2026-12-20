@@ -15,7 +15,7 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
 // パソコンのChrome・Edgeなら、画面共有を使ってパソコンで流れている音（オンライン会議など）を直接録れる
 const canCapturePC = !isIOS && !/Android/i.test(navigator.userAgent) &&
   !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
-const VERSION = '2026-12-20g';
+const VERSION = '2026-12-20h';
 /* 録音中の文字起こしをどちらでするか：'ai'（GoogleのAI）/'device'（端末の音声認識） */
 function liveEngine() {
   const e = Settings.v.liveEngine || 'auto';
@@ -222,7 +222,7 @@ function render() {
       });
       if (S.recording) {
         const t = S.segStart != null ? S.segStart : Date.now() - S.startAt;
-        html += `<div class="line interim"><span class="t">${fmtTime(t)}</span><span class="x" id="interim">${esc(S.interim || '…')}</span></div>`;
+        html += `<div class="line interim"><span class="t">${fmtTime(t)}</span><span class="x" id="interim">${esc(interimShown() || '…')}</span></div>`;
       }
       html += '</div>';
     }
@@ -283,7 +283,7 @@ function updateButtons() {
 function updateInterim() {
   const el = $('interim');
   if (!el) { render(); return; }
-  el.textContent = S.interim || '…';
+  el.textContent = interimShown() || '…';
   const t = S.segStart != null ? S.segStart : Date.now() - S.startAt;
   el.previousElementSibling.textContent = fmtTime(t);
   const main = $('main'); main.scrollTop = main.scrollHeight;
@@ -416,6 +416,66 @@ function commitLine(text) {
   S.note.lines.push({ t, text });
   if (S.recording) S.note.duration = Date.now() - S.startAt;
   DB.put(S.note).catch(() => {});
+}
+
+/* GoogleのAIから届いた「確定した文字」を書きこむ
+   AIは、同じ話の続きや直したものを「それまでの全部」としてもう一度送ってくることがある
+   （例：「長男。」→「長男。〇〇。デルタで。」→「長男。\nデルタで。」）。
+   そのまま1行ずつ足すと同じ文がくり返し並ぶので、前の行の続き・直しなら、その行を書きかえる。
+   くらべるのは、この録音でAIが書いた最後の行だけ（端末の音声認識の行とはくらべない）。 */
+const squash = (x) => String(x || '').replace(/\s+/g, '');
+function samePrefix(a, b) { let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++; return i; }
+function sameSuffix(a, b, max) { let i = 0; while (i < max && a[a.length - 1 - i] === b[b.length - 1 - i]) i++; return i; }
+// 新しい文字が、前の行の続き・直しかどうか
+function isRevision(oldText, newText) {
+  const a = squash(oldText), b = squash(newText);
+  if (!a || !b) return false;
+  if (b.startsWith(a)) return true;                       // 続き（前の行＋新しい分）
+  if (a.startsWith(b)) return false;                      // 前の行の頭だけ → 行を短くはしない（言った言葉を消さない）
+  const p = samePrefix(a, b);
+  if (p < 3) return false;
+  // 前半が同じ＝直したもの。ただし短い行で、出だしの数文字が同じだけ（「それでは…」など）なら、べつの文とみなす
+  if (p >= a.length * 0.5 && (p >= 6 || a.length - p <= 2)) return true;
+  // 前の行の頭と終わりだけが残り、まんなかが消えた（まちがって出た文字をAIが取り消したときなど）
+  const q = sameSuffix(a, b, Math.min(a.length, b.length) - p);
+  return q >= 2 && b.length < a.length && p + q === b.length;
+}
+// leftover：録音を止めたときに残っていた「途中の文字」のとき true
+function commitLiveFinal(text, leftover) {
+  text = (text || '').trim();
+  const segT = S.segStart;
+  S.segStart = null;
+  if (!text || !S.note) return;
+  const lines = S.note.lines;
+  const last = S.liveLine && lines[lines.length - 1] === S.liveLine ? S.liveLine : null;
+  // 途中の文字が、行を言い直している途中（行より短い）なら、何もしない（同じ文を足さない・行を短くしない）
+  if (leftover && last) {
+    const a = squash(last.text), b = squash(text);
+    if (a.startsWith(b) || (b.length < a.length && isRevision(last.text, text))) return;
+  }
+  if (last && isRevision(last.text, text)) {
+    last.text = text;                                     // 時刻は最初のときのまま
+  } else {
+    const t = segT != null ? segT : Date.now() - S.startAt;
+    S.liveLine = { t, text };
+    lines.push(S.liveLine);
+  }
+  if (S.recording) S.note.duration = Date.now() - S.startAt;
+  DB.put(S.note).catch(() => {});
+}
+// 途中の文字のうち、まだ行に書かれていない分（AIの行の続きなら、その続きの分だけ）
+function interimShown() {
+  const it = (S.interim || '').trim();
+  const lines = S.note ? S.note.lines : [];
+  const last = S.engine === 'ai' && S.liveLine && lines[lines.length - 1] === S.liveLine ? S.liveLine : null;
+  if (!it || !last) return it;
+  const a = squash(last.text), b = squash(it);
+  if (!a) return it;
+  if (!b.startsWith(a)) return a.startsWith(b) || isRevision(last.text, it) ? '' : it;   // 行を直している途中 → 出さない（確定すると行が書きかわる）
+  // 空白・改行をとばしながら、行と同じ分を前から取りのぞく
+  let k = 0, i = 0;
+  while (i < it.length && k < a.length) { if (!/\s/.test(it[i])) k++; i++; }
+  return it.slice(i).trim();
 }
 
 function startRecognition() {
@@ -622,7 +682,7 @@ function startLive() {
       },
       onFinal: (t) => {
         if (S.segStart == null && S.recording) S.segStart = Date.now() - S.startAt;
-        commitLine(t);
+        commitLiveFinal(t);
         S.interim = '';
         if (S.recording) render();
       },
@@ -679,7 +739,7 @@ async function startRecording() {
 
   setNotice(null);
   S.note = { id: String(Date.now()), created: Date.now(), duration: 0, lines: [], parts: [] };
-  S.interim = ''; S.segStart = null; S.restartTimes = []; S.parts = []; S.quietSince = 0;
+  S.interim = ''; S.segStart = null; S.restartTimes = []; S.parts = []; S.quietSince = 0; S.liveLine = null;
 
   S.live = null; S.liveCtx = null;
   if (wantAudio || useLive) {
@@ -744,8 +804,9 @@ async function stopRecording() {
   releaseWakeLock();
 
   if (S.rec) { try { S.rec.stop(); } catch (e) {} }
+  const wasLive = !!S.live;
   if (S.live) { S.live.stop(); S.live = null; }
-  if (S.interim) { commitLine(S.interim); S.interim = ''; }
+  if (S.interim) { if (wasLive) commitLiveFinal(S.interim, true); else commitLine(S.interim); S.interim = ''; }
   const note = S.note;
   note.duration = Date.now() - S.startAt;
 

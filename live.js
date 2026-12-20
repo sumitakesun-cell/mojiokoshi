@@ -18,10 +18,17 @@ const Live = (() => {
   /* 自動音量（AGC）：16kHz の Float32 の音を、聞きとりやすい大きさにそろえる
      - 10ミリ秒ずつ音の大きさを測る
      - 直前の約3秒でいちばん静かだったときの大きさを「まわりの雑音」とする
+       （はじめの約0.2秒は、実際に測った音でいちばん静かだった大きさを「まわりの雑音」にする。
+        こうすると、はじめから鳴っているエアコン・換気扇の音も、最初から雑音とわかる。
+        ただし -35dBFS より大きい音は、近くで話している声のことが多いので、雑音は -35dBFS までとみなす）
      - 雑音よりはっきり大きいときだけ「声」とみなし、声の大きさから音量の上げ幅を決める
-       （目標は -20dBFS。上げ幅は 0〜+30dB。大きい声はそのまま＝小さくはしない）
+       （目標は -20dBFS。上げ幅は 0〜+24dB。大きい声はそのまま＝小さくはしない）
      - 下げるときはすぐ（約0.05秒）、上げるときはゆっくり（約1〜2秒）
      - 声がないときは上げ幅を変えない（まわりの雑音だけが大きくなるのを防ぐ）
+     - 声がない時間が0.6秒より長く続いたら、音を約1/4（-12dB）までしぼる（約0.05秒かけて）。
+       しぼりすぎない・すぐにはしぼらないのは、小さい声・遠くの声の言葉の終わりや、声とわかる前の小さな音を消さないため。
+       声が来たら、すぐ（約0.01秒で）もとにもどす。言葉と言葉のあいだの「サー」という雑音を
+       大きくしてAIに聞かせないため（雑音を言葉とまちがえて、ありもしない文字が出るのを防ぐ）
      - 最後に、音が割れないよう、とても大きいところだけやわらかくおさえる */
   function makeAGC(rate = RATE, opt = {}) {
     const BLK = Math.max(1, Math.round(rate * 0.01));        // 10ミリ秒
@@ -29,16 +36,24 @@ const Live = (() => {
     const dbOf = (x) => 20 * Math.log10(Math.max(x, 1e-9));
     const lin = (db) => Math.pow(10, db / 20);
     const TARGET = opt.targetDb != null ? opt.targetDb : -20;
-    const MAXG = opt.maxGainDb != null ? opt.maxGainDb : 30;
+    const MAXG = opt.maxGainDb != null ? opt.maxGainDb : 24;
     const MIN_SPEECH = lin(-60);                               // これより小さい音は声とみなさない
+    const SILENT = lin(-100);                                  // これより小さいのは「音がまったくない」（マイクが動き出す前など）。雑音の大きさには数えない
+    const SEED_MAX = lin(-35);                                 // はじめの雑音は、これより大きいとはみなさない
+    const WARM = Math.max(1, Math.round(0.2 / bs));            // はじめの約0.2秒で、まわりの雑音を測る
     const SUB = Math.max(1, Math.round(0.25 / bs));            // 0.25秒ごとに、いちばん静かだった大きさを残す
-    const hist = new Array(12).fill(lin(-70));                 // 直前の3秒ぶん（はじめは静かな部屋と考える）
+    const hist = [];                                           // 直前の3秒ぶん（12こ）。はじめの0.2秒を測ってから入れる
+    let warmN = 0, warmMin = Infinity;
     let subMin = Infinity, subN = 0;
     const kDown = 1 - Math.exp(-bs / 0.05);                    // 下げる速さ
     const kUp = 1 - Math.exp(-bs / 0.6);                       // 上げる速さ（ほぼ2秒で落ち着く）
     const kLvUp = 1 - Math.exp(-bs / 0.05), kLvDown = 1 - Math.exp(-bs / 0.4);
+    const GATE_LOW = 0.25;                                     // 声がないときにしぼる大きさ（約 -12dB。小さい声・遠くの声を消さないよう、ひかえめに）
+    const HANG = Math.round(0.6 / bs);                         // 声がとぎれてから、しぼり始めるまで（0.6秒）
+    const GATE_STEP = (1 - GATE_LOW) / Math.max(1, Math.round(0.05 / bs));   // 約0.05秒でしぼりきる
+    let quietN = 0;                                            // 声でないかたまりが続いている数
     const LIM = 0.7;                                           // ここから上はやわらかくおさえる
-    const st = { gainDb: opt.startGainDb || 0, floor: lin(-70), level: 0, speech: false, inDb: -120, outDb: -120 };
+    const st = { gainDb: opt.startGainDb || 0, floor: SEED_MAX, level: 0, speech: false, gate: 1, inDb: -120, outDb: -120 };
     let inPow = 0, outPow = 0;                                 // メーター用（約0.1秒の平均）
     const kMeter = 1 - Math.exp(-bs / 0.1);
     const soft = (x) => {
@@ -56,9 +71,18 @@ const Live = (() => {
         const pow = s / (end - o);
         const r = Math.sqrt(pow);
         // まわりの雑音の大きさ（直前の約3秒でいちばん静かだったとき）
-        subMin = Math.min(subMin, Math.max(r, 1e-6));
-        if (++subN >= SUB) { hist.shift(); hist.push(subMin); subMin = Infinity; subN = 0; }
-        st.floor = Math.min(subMin, ...hist);
+        if (r >= SILENT) {
+          if (warmN < WARM) {
+            warmMin = Math.min(warmMin, r);
+            if (++warmN >= WARM) { const seed = Math.min(warmMin, SEED_MAX); for (let k = 0; k < 12; k++) hist.push(seed); }
+          }
+          subMin = Math.min(subMin, r);
+        }
+        if (++subN >= SUB) {
+          if (hist.length && subMin !== Infinity) { hist.shift(); hist.push(subMin); }
+          subMin = Infinity; subN = 0;
+        }
+        st.floor = hist.length ? Math.min(subMin, ...hist) : Math.min(warmMin, SEED_MAX);
         st.speech = r > MIN_SPEECH && r > st.floor * 2.5;
         let g0 = st.gainDb;
         if (st.speech) {
@@ -71,8 +95,13 @@ const Live = (() => {
         // それより少し上は、最後のやわらかいおさえ（soft）にまかせる。机をたたいた音などで上げ幅が消えすぎないように）
         const over = dbOf(pk) + Math.max(g0, st.gainDb) - (-3);
         if (over > 0) { st.gainDb = Math.max(0, Math.max(g0, st.gainDb) - over); g0 = Math.min(g0, st.gainDb); }
+        // 声がないときは音をしぼる（声が来たらすぐもどす）
+        const gt0 = st.gate;
+        quietN = st.speech ? 0 : quietN + 1;
+        if (quietN === 0) st.gate = 1;
+        else if (quietN > HANG) st.gate = Math.max(GATE_LOW, st.gate - GATE_STEP);
         // かたまりの中で上げ幅をなめらかに変える
-        const ga = lin(g0), gb = lin(st.gainDb), n = end - o;
+        const ga = lin(g0) * gt0, gb = lin(st.gainDb) * st.gate, n = end - o;
         let so = 0;
         for (let i = o; i < end; i++) {
           const g = ga + (gb - ga) * ((i - o + 1) / n);
